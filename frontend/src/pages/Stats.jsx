@@ -1,7 +1,7 @@
 import { api } from '../api.js'
 import { STATUSES } from '../statuses.js'
 
-export default function Stats({ stats, refreshStats }) {
+export default function Stats({ stats, refreshStats, notify }) {
   if (!stats) {
     return (
       <div className="page">
@@ -24,9 +24,13 @@ export default function Stats({ stats, refreshStats }) {
           <p className="page-sub">How much Russian you have collected so far.</p>
         </div>
         <div className="head-actions">
-          <a className="btn ghost" href={api.ankiUrl}>
+          <button
+            type="button"
+            className="btn ghost"
+            onClick={() => api.downloadAnki().catch((err) => notify?.(err.message, 'error'))}
+          >
             Export Anki
-          </a>
+          </button>
           <button type="button" className="btn" onClick={refreshStats}>
             Refresh
           </button>

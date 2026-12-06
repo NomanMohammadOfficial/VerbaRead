@@ -1,38 +1,89 @@
+import contextvars
 import json
 import os
+import threading
 import time
+
 import requests
 from dotenv import load_dotenv
+
 import db
 
 load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
 
-URL = os.getenv("SUPABASE_URL", "").strip()
+URL = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
 KEY = os.getenv("SUPABASE_SERVICE_KEY", "").strip()
 REMOTE = bool(URL and KEY)
 REST = f"{URL}/rest/v1" if URL else ""
+# On serverless hosts the local SQLite file is ephemeral and per-instance, so a
+# silent fallback would lose data. Only fall back outside Vercel unless explicitly allowed.
+STRICT = os.getenv("RU_READER_STRICT_REMOTE") == "1"
+ALLOW_LOCAL_FALLBACK = (
+    not STRICT
+    and (not os.getenv("VERCEL") or os.getenv("RU_READER_ALLOW_LOCAL_FALLBACK") == "1")
+)
+
+LOCAL_USER = "local"
+
+_current_user = contextvars.ContextVar("verbaread_user_id", default=None)
+
+_seed_lock = threading.Lock()
+_seeded = set()
+
 
 class StoreError(RuntimeError):
     pass
 
+
+def set_user_id(user_id):
+    _current_user.set(user_id or LOCAL_USER)
+
+
+def current_user_id():
+    return _current_user.get() or LOCAL_USER
+
+
+def _uid():
+    uid = _current_user.get() or LOCAL_USER
+    if REMOTE and uid == LOCAL_USER:
+        raise StoreError("No authenticated user for this Supabase request")
+    return uid
+
+
+def _scoped(params=None):
+    p = dict(params or {})
+    p["user_id"] = f"eq.{_uid()}"
+    return p
+
+
+def _payload(data):
+    p = dict(data)
+    p["user_id"] = _uid()
+    return p
+
+
 def backend():
     return "supabase" if REMOTE else "sqlite"
+
 
 def target():
     return REST if REMOTE else db.DB_PATH
 
+
 def now():
     return int(time.time())
+
 
 def _headers(prefer=None):
     h = {
         "apikey": KEY,
         "Authorization": f"Bearer {KEY}",
-        "Content-Type": "application/json"
+        "Content-Type": "application/json",
     }
     if prefer:
         h["Prefer"] = prefer
     return h
+
 
 def _check(response):
     if 200 <= response.status_code < 300:
@@ -40,24 +91,21 @@ def _check(response):
     snippet = response.text[:300] if response.text else ""
     raise StoreError(f"Supabase request failed: {response.status_code} {snippet}")
 
+
 def _rest(method, table, params=None, payload=None, prefer=None, extra=None, return_raw=False):
     url = f"{REST}/{table}"
-    if params:
-        url += "?" + "&".join(f"{k}={v}" for k, v in params.items())
     headers = _headers(prefer)
     if extra:
         headers.update(extra)
     try:
-        if method == "GET":
-            r = requests.get(url, headers=headers, timeout=30)
-        elif method == "POST":
-            r = requests.post(url, headers=headers, json=payload, timeout=30)
-        elif method == "PATCH":
-            r = requests.patch(url, headers=headers, json=payload, timeout=30)
-        elif method == "DELETE":
-            r = requests.delete(url, headers=headers, timeout=30)
-        else:
-            raise ValueError(f"Unsupported method: {method}")
+        r = requests.request(
+            method,
+            url,
+            params=params,
+            headers=headers,
+            json=payload,
+            timeout=30,
+        )
         _check(r)
         if return_raw:
             return r
@@ -67,8 +115,10 @@ def _rest(method, table, params=None, payload=None, prefer=None, extra=None, ret
     except requests.RequestException as e:
         raise StoreError(f"Network error: {e}")
 
+
 def _fetch(table, params=None):
     return _rest("GET", table, params)
+
 
 def _count(table, params=None):
     p = dict(params or {})
@@ -89,135 +139,152 @@ def _count(table, params=None):
     except Exception:
         return 0
 
+
 LESSON_COLUMNS = "id,title,text,source_type,youtube_id,audio_url,cues_json,created_at,last_opened_at,position"
+WORD_COLUMNS = "id,lemma,surface,translation,grammar,status,ease,interval_days,reps,lapses,due_at,created_at,updated_at,last_reviewed_at"
 LESSON_FIELDS = ("title", "position", "last_opened_at")
 WORD_FIELDS = ("lemma", "surface", "translation", "grammar", "status", "reps", "lapses", "ease", "interval_days", "due_at", "last_reviewed_at")
 
+
 def lesson_list(limit=100):
     if REMOTE:
-        params = {
+        params = _scoped({
             "select": LESSON_COLUMNS,
             "order": "last_opened_at.desc.nullslast,created_at.desc",
-            "limit": str(limit)
-        }
+            "limit": str(limit),
+        })
         return _fetch("lessons", params)
-    else:
-        return db.rows(
-            "SELECT id, title, text, source_type, youtube_id, audio_url, cues_json, created_at, last_opened_at, position FROM lessons ORDER BY last_opened_at DESC NULLS LAST, created_at DESC LIMIT ?",
-            (limit,)
-        )
+    return db.rows(
+        f"SELECT {LESSON_COLUMNS} FROM lessons WHERE user_id = ? ORDER BY last_opened_at DESC NULLS LAST, created_at DESC LIMIT ?",
+        (_uid(), limit),
+    )
+
 
 def lesson_get(lesson_id):
     if REMOTE:
-        params = {"select": LESSON_COLUMNS, "id": f"eq.{lesson_id}"}
+        params = _scoped({"select": LESSON_COLUMNS, "id": f"eq.{lesson_id}"})
         rows = _fetch("lessons", params)
         return rows[0] if rows else None
-    else:
-        return db.row(
-            "SELECT id, title, text, source_type, youtube_id, audio_url, cues_json, created_at, last_opened_at, position FROM lessons WHERE id = ?",
-            (lesson_id,)
-        )
+    return db.row(
+        f"SELECT {LESSON_COLUMNS} FROM lessons WHERE user_id = ? AND id = ?",
+        (_uid(), lesson_id),
+    )
+
 
 def lesson_create(title, text, source_type, youtube_id=None, audio_url=None, cues_json=None):
     ts = now()
     if REMOTE:
-        payload = {
+        payload = _payload({
             "title": title,
             "text": text,
             "source_type": source_type,
             "youtube_id": youtube_id,
             "audio_url": audio_url,
             "cues_json": cues_json,
-            "created_at": ts
-        }
+            "created_at": ts,
+        })
         rows = _rest("POST", "lessons", payload=payload, prefer="return=representation")
         return rows[0] if rows else None
-    else:
-        db.execute(
-            "INSERT INTO lessons (title, text, source_type, youtube_id, audio_url, cues_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (title, text, source_type, youtube_id, audio_url, cues_json, ts)
-        )
-        return db.row("SELECT id, title, text, source_type, youtube_id, audio_url, cues_json, created_at, last_opened_at, position FROM lessons WHERE id = last_insert_rowid()")
+    db.execute(
+        "INSERT INTO lessons (user_id, title, text, source_type, youtube_id, audio_url, cues_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (_uid(), title, text, source_type, youtube_id, audio_url, cues_json, ts),
+    )
+    return db.row(
+        f"SELECT {LESSON_COLUMNS} FROM lessons WHERE user_id = ? AND id = last_insert_rowid()",
+        (_uid(),),
+    )
+
 
 def lesson_update(lesson_id, **fields):
     filtered = {k: v for k, v in fields.items() if k in LESSON_FIELDS}
     if not filtered:
         return
     if REMOTE:
-        filtered["updated_at"] = now()
-        params = {"id": f"eq.{lesson_id}"}
+        params = _scoped({"id": f"eq.{lesson_id}"})
         _rest("PATCH", "lessons", params, filtered, prefer="return=minimal")
     else:
         pairs = ", ".join(f"{k} = ?" for k in filtered.keys())
-        db.execute(f"UPDATE lessons SET {pairs} WHERE id = ?", (*filtered.values(), lesson_id))
+        db.execute(
+            f"UPDATE lessons SET {pairs} WHERE user_id = ? AND id = ?",
+            (*filtered.values(), _uid(), lesson_id),
+        )
+
 
 def lesson_delete(lesson_id):
     if REMOTE:
-        params = {"id": f"eq.{lesson_id}"}
+        params = _scoped({"id": f"eq.{lesson_id}"})
         _rest("DELETE", "lessons", params)
     else:
-        db.execute("DELETE FROM lessons WHERE id = ?", (lesson_id,))
+        db.execute("DELETE FROM lessons WHERE user_id = ? AND id = ?", (_uid(), lesson_id))
+
 
 def lesson_total():
     if REMOTE:
-        return _count("lessons")
-    else:
-        return db.row("SELECT COUNT(*) AS c FROM lessons")["c"]
+        return _count("lessons", _scoped())
+    return db.row("SELECT COUNT(*) AS c FROM lessons WHERE user_id = ?", (_uid(),))["c"]
+
 
 def word_vocab():
     if REMOTE:
-        params = {"select": "id,lemma,status"}
-        rows = _fetch("words", params)
-        return {r["lemma"]: r for r in rows}
+        rows = _fetch("words", _scoped({"select": "id,lemma,status"}))
     else:
-        rows = db.rows("SELECT id, lemma, status FROM words")
-        return {r["lemma"]: r for r in rows}
+        rows = db.rows("SELECT id, lemma, status FROM words WHERE user_id = ?", (_uid(),))
+    return {r["lemma"]: r for r in rows}
+
 
 def word_table():
     if REMOTE:
-        params = {"select": "id,lemma,surface,translation,grammar,status,ease,interval_days,reps,lapses,due_at,created_at,updated_at,last_reviewed_at"}
-        rows = _fetch("words", params)
-        return {r["lemma"]: r for r in rows}
+        rows = _fetch("words", _scoped({"select": WORD_COLUMNS}))
     else:
-        rows = db.rows("SELECT id, lemma, surface, translation, grammar, status, ease, interval_days, reps, lapses, due_at, created_at, updated_at, last_reviewed_at FROM words")
-        return {r["lemma"]: r for r in rows}
+        rows = db.rows(f"SELECT {WORD_COLUMNS} FROM words WHERE user_id = ?", (_uid(),))
+    return {r["lemma"]: r for r in rows}
+
 
 def word_by_lemma(lemma):
     if REMOTE:
-        params = {"select": "id,lemma,surface,translation,grammar,status,ease,interval_days,reps,lapses,due_at,created_at,updated_at,last_reviewed_at", "lemma": f"eq.{lemma}"}
+        params = _scoped({"select": WORD_COLUMNS, "lemma": f"eq.{lemma}"})
         rows = _fetch("words", params)
         return rows[0] if rows else None
-    else:
-        return db.row("SELECT id, lemma, surface, translation, grammar, status, ease, interval_days, reps, lapses, due_at, created_at, updated_at, last_reviewed_at FROM words WHERE lemma = ?", (lemma,))
+    return db.row(
+        f"SELECT {WORD_COLUMNS} FROM words WHERE user_id = ? AND lemma = ?",
+        (_uid(), lemma),
+    )
+
 
 def word_by_id(word_id):
     if REMOTE:
-        params = {"select": "id,lemma,surface,translation,grammar,status,ease,interval_days,reps,lapses,due_at,created_at,updated_at,last_reviewed_at", "id": f"eq.{word_id}"}
+        params = _scoped({"select": WORD_COLUMNS, "id": f"eq.{word_id}"})
         rows = _fetch("words", params)
         return rows[0] if rows else None
-    else:
-        return db.row("SELECT id, lemma, surface, translation, grammar, status, ease, interval_days, reps, lapses, due_at, created_at, updated_at, last_reviewed_at FROM words WHERE id = ?", (word_id,))
+    return db.row(
+        f"SELECT {WORD_COLUMNS} FROM words WHERE user_id = ? AND id = ?",
+        (_uid(), word_id),
+    )
+
 
 def word_create(lemma, surface, translation, grammar):
     ts = now()
     if REMOTE:
-        payload = {
+        payload = _payload({
             "lemma": lemma,
             "surface": surface,
             "translation": translation,
             "grammar": grammar,
             "status": 1,
             "due_at": ts,
-            "created_at": ts
-        }
+            "created_at": ts,
+        })
         rows = _rest("POST", "words", payload=payload, prefer="return=representation")
         return rows[0] if rows else None
-    else:
-        db.execute(
-            "INSERT INTO words (lemma, surface, translation, grammar, status, due_at, created_at) VALUES (?, ?, ?, ?, 1, ?, ?)",
-            (lemma, surface, translation, grammar, ts, ts)
-        )
-        return db.row("SELECT id, lemma, surface, translation, grammar, status, ease, interval_days, reps, lapses, due_at, created_at, updated_at, last_reviewed_at FROM words WHERE id = last_insert_rowid()")
+    db.execute(
+        "INSERT INTO words (user_id, lemma, surface, translation, grammar, status, due_at, created_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)",
+        (_uid(), lemma, surface, translation, grammar, ts, ts),
+    )
+    return db.row(
+        f"SELECT {WORD_COLUMNS} FROM words WHERE user_id = ? AND id = last_insert_rowid()",
+        (_uid(),),
+    )
+
 
 def word_update(word_id, **fields):
     filtered = {k: v for k, v in fields.items() if k in WORD_FIELDS}
@@ -232,23 +299,28 @@ def word_update(word_id, **fields):
         for float_field in ("ease", "interval_days"):
             if float_field in filtered and filtered[float_field] is not None:
                 filtered[float_field] = float(filtered[float_field])
-        params = {"id": f"eq.{word_id}"}
+        params = _scoped({"id": f"eq.{word_id}"})
         _rest("PATCH", "words", params, filtered, prefer="return=minimal")
     else:
         filtered["updated_at"] = now()
         pairs = ", ".join(f"{k} = ?" for k in filtered.keys())
-        db.execute(f"UPDATE words SET {pairs} WHERE id = ?", (*filtered.values(), word_id))
+        db.execute(
+            f"UPDATE words SET {pairs} WHERE user_id = ? AND id = ?",
+            (*filtered.values(), _uid(), word_id),
+        )
+
 
 def word_delete(word_id):
     if REMOTE:
-        params = {"id": f"eq.{word_id}"}
+        params = _scoped({"id": f"eq.{word_id}"})
         _rest("DELETE", "words", params)
     else:
-        db.execute("DELETE FROM words WHERE id = ?", (word_id,))
+        db.execute("DELETE FROM words WHERE user_id = ? AND id = ?", (_uid(), word_id))
+
 
 def word_query(status=None, q=None, due=None, limit=100):
     if REMOTE:
-        params = {"select": "id,lemma,surface,translation,grammar,status,ease,interval_days,reps,lapses,due_at,created_at,updated_at,last_reviewed_at", "limit": str(limit)}
+        params = _scoped({"select": WORD_COLUMNS, "limit": str(limit)})
         filters = []
         if status is not None:
             filters.append(f"status.eq.{status}")
@@ -262,207 +334,302 @@ def word_query(status=None, q=None, due=None, limit=100):
             parts = filters[0].split(".", 1)
             params[parts[0]] = parts[1] if len(parts) > 1 else ""
         return _fetch("words", params)
-    else:
-        conds = []
-        args = []
-        if status is not None:
-            conds.append("status = ?")
-            args.append(status)
-        if q:
-            conds.append("lemma LIKE ?")
-            args.append(f"%{q}%")
-        if due is not None:
-            conds.append("(due_at IS NULL OR due_at <= ?)")
-            args.append(due)
-        where = " AND ".join(conds) if conds else "1"
-        args.append(limit)
-        return db.rows(f"SELECT id, lemma, surface, translation, grammar, status, ease, interval_days, reps, lapses, due_at, created_at, updated_at, last_reviewed_at FROM words WHERE {where} LIMIT ?", args)
+    conds = ["user_id = ?"]
+    args = [_uid()]
+    if status is not None:
+        conds.append("status = ?")
+        args.append(status)
+    if q:
+        conds.append("lemma LIKE ?")
+        args.append(f"%{q}%")
+    if due is not None:
+        conds.append("(due_at IS NULL OR due_at <= ?)")
+        args.append(due)
+    args.append(limit)
+    return db.rows(
+        f"SELECT {WORD_COLUMNS} FROM words WHERE {' AND '.join(conds)} LIMIT ?",
+        args,
+    )
+
 
 def word_due():
     ts = now()
     if REMOTE:
-        params = {
+        params = _scoped({
             "select": "id,lemma,surface,translation,status,reps",
-            "order": "due_at.asc.nullsfirst,lemma.asc"
-        }
-        params["or"] = f"(due_at.is.null,due_at.lte.{ts})"
+            "order": "due_at.asc.nullsfirst,lemma.asc",
+            "or": f"(due_at.is.null,due_at.lte.{ts})",
+        })
         return _fetch("words", params)
-    else:
-        return db.rows("SELECT id, lemma, surface, translation, status, reps FROM words WHERE due_at IS NULL OR due_at <= ? ORDER BY due_at ASC, lemma ASC", (ts,))
+    return db.rows(
+        "SELECT id, lemma, surface, translation, status, reps FROM words WHERE user_id = ? AND (due_at IS NULL OR due_at <= ?) ORDER BY due_at ASC, lemma ASC",
+        (_uid(), ts),
+    )
+
 
 def word_status_counts():
     if REMOTE:
-        rows = _fetch("words", {"select": "status"})
+        rows = _fetch("words", _scoped({"select": "status"}))
         counts = {}
         for r in rows:
             s = r["status"]
             counts[s] = counts.get(s, 0) + 1
         return counts
-    else:
-        rows = db.rows("SELECT status, COUNT(*) AS c FROM words GROUP BY status")
-        return {r["status"]: r["c"] for r in rows}
+    rows = db.rows(
+        "SELECT status, COUNT(*) AS c FROM words WHERE user_id = ? GROUP BY status",
+        (_uid(),),
+    )
+    return {r["status"]: r["c"] for r in rows}
+
 
 def word_total():
     if REMOTE:
-        return _count("words")
-    else:
-        return db.row("SELECT COUNT(*) AS c FROM words")["c"]
+        return _count("words", _scoped())
+    return db.row("SELECT COUNT(*) AS c FROM words WHERE user_id = ?", (_uid(),))["c"]
+
 
 def word_due_total():
     ts = now()
     if REMOTE:
-        params = {"or": f"(due_at.is.null,due_at.lte.{ts})"}
+        params = _scoped({"or": f"(due_at.is.null,due_at.lte.{ts})"})
         return _count("words", params)
-    else:
-        return db.row("SELECT COUNT(*) AS c FROM words WHERE due_at IS NULL OR due_at <= ?", (ts,))["c"]
+    return db.row(
+        "SELECT COUNT(*) AS c FROM words WHERE user_id = ? AND (due_at IS NULL OR due_at <= ?)",
+        (_uid(), ts),
+    )["c"]
+
 
 def word_all():
     if REMOTE:
-        params = {"select": "id,lemma,surface,translation,grammar,status,ease,interval_days,reps,lapses,due_at,created_at,updated_at,last_reviewed_at"}
-        return _fetch("words", params)
-    else:
-        return db.rows("SELECT id, lemma, surface, translation, grammar, status, ease, interval_days, reps, lapses, due_at, created_at, updated_at, last_reviewed_at FROM words")
+        return _fetch("words", _scoped({"select": WORD_COLUMNS}))
+    return db.rows(f"SELECT {WORD_COLUMNS} FROM words WHERE user_id = ?", (_uid(),))
+
 
 def context_exists(word_id, sentence):
     if REMOTE:
-        params = {"select": "id", "word_id": f"eq.{word_id}", "sentence": f"eq.{sentence}"}
+        params = _scoped({"select": "id", "word_id": f"eq.{word_id}", "sentence": f"eq.{sentence}"})
         rows = _fetch("contexts", params)
         return bool(rows)
-    else:
-        return db.row("SELECT 1 FROM contexts WHERE word_id = ? AND sentence = ?", (word_id, sentence)) is not None
+    return db.row(
+        "SELECT 1 FROM contexts WHERE user_id = ? AND word_id = ? AND sentence = ?",
+        (_uid(), word_id, sentence),
+    ) is not None
+
 
 def context_add(word_id, lesson_id, sentence):
     ts = now()
     if REMOTE:
-        payload = {"word_id": word_id, "lesson_id": lesson_id, "sentence": sentence, "created_at": ts}
+        payload = _payload({
+            "word_id": word_id,
+            "lesson_id": lesson_id,
+            "sentence": sentence,
+            "created_at": ts,
+        })
         _rest("POST", "contexts", payload=payload, prefer="return=minimal")
     else:
-        db.execute("INSERT INTO contexts (word_id, lesson_id, sentence, created_at) VALUES (?, ?, ?, ?)", (word_id, lesson_id, sentence, ts))
+        db.execute(
+            "INSERT INTO contexts (user_id, word_id, lesson_id, sentence, created_at) VALUES (?, ?, ?, ?, ?)",
+            (_uid(), word_id, lesson_id, sentence, ts),
+        )
+
 
 def context_recent(word_id, limit=3):
     if REMOTE:
-        params = {
+        params = _scoped({
             "select": "sentence,lesson_id,lessons(title)",
             "word_id": f"eq.{word_id}",
             "order": "created_at.desc",
-            "limit": str(limit)
-        }
+            "limit": str(limit),
+        })
         rows = _fetch("contexts", params)
         for r in rows:
-            if "lessons" in r and r["lessons"]:
-                r["lesson_title"] = r["lessons"]["title"]
-            del r["lessons"]
+            lesson = r.pop("lessons", None)
+            if lesson:
+                r["lesson_title"] = lesson.get("title")
         return rows
-    else:
-        return db.rows("""
-            SELECT c.sentence, c.lesson_id, l.title AS lesson_title
-            FROM contexts c
-            LEFT JOIN lessons l ON c.lesson_id = l.id
-            WHERE c.word_id = ?
-            ORDER BY c.created_at DESC
-            LIMIT ?
-        """, (word_id, limit))
+    return db.rows(
+        """
+        SELECT c.sentence, c.lesson_id, l.title AS lesson_title
+        FROM contexts c
+        LEFT JOIN lessons l ON c.lesson_id = l.id
+        WHERE c.user_id = ? AND c.word_id = ?
+        ORDER BY c.created_at DESC
+        LIMIT ?
+        """,
+        (_uid(), word_id, limit),
+    )
+
 
 def context_titles(word_id, limit=8):
     if REMOTE:
-        params = {
+        params = _scoped({
             "select": "lesson_id,lessons(title)",
             "word_id": f"eq.{word_id}",
             "order": "created_at.desc",
-            "limit": str(limit)
-        }
+            "limit": str(limit),
+        })
         rows = _fetch("contexts", params)
         result = []
         for r in rows:
-            if "lessons" in r and r["lessons"]:
-                result.append({"lesson_id": r["lesson_id"], "lesson_title": r["lessons"]["title"]})
+            lesson = r.get("lessons")
+            if lesson:
+                result.append({"lesson_id": r["lesson_id"], "lesson_title": lesson.get("title")})
         return result
-    else:
-        return db.rows("""
-            SELECT c.lesson_id, l.title AS lesson_title
-            FROM contexts c
-            LEFT JOIN lessons l ON c.lesson_id = l.id
-            WHERE c.word_id = ?
-            ORDER BY c.created_at DESC
-            LIMIT ?
-        """, (word_id, limit))
+    return db.rows(
+        """
+        SELECT c.lesson_id, l.title AS lesson_title
+        FROM contexts c
+        LEFT JOIN lessons l ON c.lesson_id = l.id
+        WHERE c.user_id = ? AND c.word_id = ?
+        ORDER BY c.created_at DESC
+        LIMIT ?
+        """,
+        (_uid(), word_id, limit),
+    )
+
 
 def context_latest(word_id):
     if REMOTE:
-        params = {
+        params = _scoped({
             "select": "sentence",
             "word_id": f"eq.{word_id}",
             "order": "created_at.desc",
-            "limit": "1"
-        }
+            "limit": "1",
+        })
         rows = _fetch("contexts", params)
         return rows[0]["sentence"] if rows else None
-    else:
-        r = db.row("SELECT sentence FROM contexts WHERE word_id = ? ORDER BY created_at DESC LIMIT 1", (word_id,))
-        return r["sentence"] if r else None
+    r = db.row(
+        "SELECT sentence FROM contexts WHERE user_id = ? AND word_id = ? ORDER BY created_at DESC LIMIT 1",
+        (_uid(), word_id),
+    )
+    return r["sentence"] if r else None
+
 
 def context_count(word_id):
     if REMOTE:
-        params = {"word_id": f"eq.{word_id}"}
-        return _count("contexts", params)
+        return _count("contexts", _scoped({"word_id": f"eq.{word_id}"}))
+    return db.row(
+        "SELECT COUNT(*) AS c FROM contexts WHERE user_id = ? AND word_id = ?",
+        (_uid(), word_id),
+    )["c"]
+
+
+def context_counts(word_ids):
+    ids = [int(w) for w in word_ids]
+    if not ids:
+        return {}
+    if REMOTE:
+        rows = _fetch("contexts", _scoped({
+            "select": "word_id",
+            "word_id": f"in.({','.join(str(i) for i in ids)})",
+            "limit": "100000",
+        }))
+        counts = {}
+        for r in rows:
+            counts[r["word_id"]] = counts.get(r["word_id"], 0) + 1
+        return counts
+    placeholders = ",".join("?" for _ in ids)
+    rows = db.rows(
+        f"SELECT word_id, COUNT(*) AS c FROM contexts WHERE user_id = ? AND word_id IN ({placeholders}) GROUP BY word_id",
+        (_uid(), *ids),
+    )
+    return {r["word_id"]: r["c"] for r in rows}
+
+
+def context_latest_many(word_ids):
+    ids = [int(w) for w in word_ids]
+    if not ids:
+        return {}
+    if REMOTE:
+        rows = _fetch("contexts", _scoped({
+            "select": "word_id,sentence",
+            "word_id": f"in.({','.join(str(i) for i in ids)})",
+            "order": "created_at.desc",
+            "limit": "100000",
+        }))
     else:
-        return db.row("SELECT COUNT(*) AS c FROM contexts WHERE word_id = ?", (word_id,))["c"]
+        placeholders = ",".join("?" for _ in ids)
+        rows = db.rows(
+            f"SELECT word_id, sentence FROM contexts WHERE user_id = ? AND word_id IN ({placeholders}) ORDER BY created_at DESC",
+            (_uid(), *ids),
+        )
+    latest = {}
+    for r in rows:
+        latest.setdefault(r["word_id"], r["sentence"])
+    return latest
+
 
 def review_add(word_id, grade, interval_before, interval_after, reviewed_at):
     if REMOTE:
-        payload = {
+        payload = _payload({
             "word_id": int(word_id),
             "grade": int(grade),
             "interval_before": float(interval_before),
             "interval_after": float(interval_after),
             "reviewed_at": int(reviewed_at),
-        }
+        })
         _rest("POST", "reviews", payload=payload, prefer="return=minimal")
     else:
         db.execute(
-            "INSERT INTO reviews (word_id, grade, interval_before, interval_after, reviewed_at) VALUES (?, ?, ?, ?, ?)",
-            (word_id, grade, interval_before, interval_after, reviewed_at)
+            "INSERT INTO reviews (user_id, word_id, grade, interval_before, interval_after, reviewed_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (_uid(), word_id, grade, interval_before, interval_after, reviewed_at),
         )
+
 
 def review_times_since(ts):
     if REMOTE:
-        params = {
+        params = _scoped({
             "select": "reviewed_at",
             "reviewed_at": f"gte.{ts}",
             "order": "reviewed_at.asc",
-            "limit": "100000"
-        }
+            "limit": "100000",
+        })
         rows = _fetch("reviews", params)
         return [r["reviewed_at"] for r in rows]
-    else:
-        rows = db.rows("SELECT reviewed_at FROM reviews WHERE reviewed_at >= ? ORDER BY reviewed_at ASC", (ts,))
-        return [r["reviewed_at"] for r in rows]
+    rows = db.rows(
+        "SELECT reviewed_at FROM reviews WHERE user_id = ? AND reviewed_at >= ? ORDER BY reviewed_at ASC",
+        (_uid(), ts),
+    )
+    return [r["reviewed_at"] for r in rows]
+
 
 def translation_get(text, target_lang):
     if REMOTE:
-        params = {"select": "result", "source": f"eq.{text}", "target_lang": f"eq.{target_lang}"}
+        params = _scoped({"select": "result", "source": f"eq.{text}", "target_lang": f"eq.{target_lang}"})
         rows = _fetch("translations", params)
         return rows[0]["result"] if rows else None
-    else:
-        r = db.row("SELECT result FROM translations WHERE source = ? AND target_lang = ?", (text, target_lang))
-        return r["result"] if r else None
+    r = db.row(
+        "SELECT result FROM translations WHERE user_id = ? AND source = ? AND target_lang = ?",
+        (_uid(), text, target_lang),
+    )
+    return r["result"] if r else None
+
 
 def translation_put(text, target_lang, result):
     ts = now()
     if REMOTE:
-        payload = {"source": text, "target_lang": target_lang, "result": result, "created_at": ts}
+        payload = _payload({
+            "source": text,
+            "target_lang": target_lang,
+            "result": result,
+            "created_at": ts,
+        })
         _rest("POST", "translations", payload=payload, prefer="resolution=merge-duplicates,return=minimal")
     else:
-        db.execute("INSERT OR REPLACE INTO translations (source, target_lang, result, created_at) VALUES (?, ?, ?, ?)", (text, target_lang, result, ts))
+        db.execute(
+            "INSERT OR REPLACE INTO translations (user_id, source, target_lang, result, created_at) VALUES (?, ?, ?, ?, ?)",
+            (_uid(), text, target_lang, result, ts),
+        )
+
 
 def dictionary_get(lemma):
     if REMOTE:
         params = {"select": "payload", "lemma": f"eq.{lemma}"}
         rows = _fetch("dictionary_cache", params)
         return json.loads(rows[0]["payload"]) if rows else None
-    else:
-        r = db.row("SELECT payload FROM dictionary_cache WHERE lemma = ?", (lemma,))
-        return json.loads(r["payload"]) if r else None
+    r = db.row("SELECT payload FROM dictionary_cache WHERE lemma = ?", (lemma,))
+    return json.loads(r["payload"]) if r else None
+
 
 def dictionary_put(lemma, payload):
     ts = now()
@@ -471,29 +638,53 @@ def dictionary_put(lemma, payload):
         p = {"lemma": lemma, "payload": payload_str, "created_at": ts}
         _rest("POST", "dictionary_cache", payload=p, prefer="resolution=merge-duplicates,return=minimal")
     else:
-        db.execute("INSERT OR REPLACE INTO dictionary_cache (lemma, payload, created_at) VALUES (?, ?, ?)", (lemma, payload_str, ts))
+        db.execute(
+            "INSERT OR REPLACE INTO dictionary_cache (lemma, payload, created_at) VALUES (?, ?, ?)",
+            (lemma, payload_str, ts),
+        )
+
+
+def ensure_seeded():
+    uid = _uid()
+    if uid in _seeded:
+        return
+    with _seed_lock:
+        if uid in _seeded:
+            return
+        try:
+            if lesson_total() > 0:
+                _seeded.add(uid)
+                return
+            for title, text in db.SEED_LESSONS:
+                lesson_create(title, text, "text")
+            _seeded.add(uid)
+        except StoreError:
+            raise
+
 
 def init():
+    global REMOTE, REST
     if REMOTE:
-        probe = {
-            "lessons": "id",
-            "words": "id",
-            "contexts": "id",
-            "reviews": "id",
-            "translations": "source",
-            "dictionary_cache": "lemma"
-        }
-        for table, col in probe.items():
-            try:
-                params = {"select": col, "limit": "1"}
-                _fetch(table, params)
-            except StoreError as e:
-                raise StoreError(f"Supabase table '{table}' not accessible. Run supabase/schema.sql in the Supabase SQL editor, or unset SUPABASE_URL and SUPABASE_SERVICE_KEY to use the local database.")
-        if lesson_total() == 0:
-            for lesson in db.SEED_LESSONS:
-                title = lesson[0]
-                existing = _fetch("lessons", {"select": "id", "title": f"eq.{title}", "limit": "1"})
-                if not existing:
-                    lesson_create(lesson[0], lesson[1], "text")
-    else:
+        try:
+            _fetch("lessons", {"select": "id,user_id", "limit": "1"})
+        except StoreError as exc:
+            if not ALLOW_LOCAL_FALLBACK:
+                raise StoreError(
+                    f"Supabase unavailable at {URL}: {exc}. "
+                    "Check SUPABASE_URL and SUPABASE_SERVICE_KEY in the deployment "
+                    "environment, and make sure supabase/schema.sql has been applied "
+                    "(it adds the per-user user_id columns)."
+                ) from exc
+            print(
+                f"Warning: Supabase unavailable ({exc}). "
+                f"Falling back to local SQLite at {db.DB_PATH}."
+            )
+            REMOTE = False
+            REST = ""
+    if not REMOTE:
+        if os.getenv("VERCEL"):
+            print(
+                "Warning: SUPABASE_URL/SUPABASE_SERVICE_KEY not set. Using ephemeral "
+                "SQLite under /tmp; data will not persist across deployments or instances."
+            )
         db.init_db()

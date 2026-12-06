@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from './api.js'
+import { AuthProvider, useAuth } from './auth.jsx'
+import Login from './Login.jsx'
 import Library from './pages/Library.jsx'
 import Reader from './pages/Reader.jsx'
 import Vocabulary from './pages/Vocabulary.jsx'
@@ -94,6 +96,15 @@ function updateBrowserUrl(toPage, toLessonId = null) {
 }
 
 export default function App() {
+  return (
+    <AuthProvider>
+      <AppShell />
+    </AuthProvider>
+  )
+}
+
+function AppShell() {
+  const { enabled, session, loading, signOut } = useAuth()
   const initialRoute = getRouteFromLocation()
   const [page, setPage] = useState(initialRoute.page)
   const [lessonId, setLessonId] = useState(initialRoute.lessonId)
@@ -116,8 +127,9 @@ export default function App() {
   }, [])
 
   useEffect(() => {
+    if (enabled && !session) return
     refreshStats()
-  }, [refreshStats])
+  }, [refreshStats, enabled, session])
 
   useEffect(() => () => clearTimeout(timerRef.current), [])
 
@@ -141,6 +153,18 @@ export default function App() {
 
   const activePage = page === 'reader' && !lessonId ? 'library' : page
   const due = stats?.due || 0
+
+  if (loading) {
+    return (
+      <div className="page">
+        <div className="state-card">Loading…</div>
+      </div>
+    )
+  }
+
+  if (enabled && !session) {
+    return <Login />
+  }
 
   return (
     <div className="app-shell">
@@ -167,10 +191,25 @@ export default function App() {
           ))}
         </nav>
         <div className="sidebar-foot">
-          <a className="btn ghost small" href={api.ankiUrl} download="ru-reader-anki.txt">
+          <button
+            type="button"
+            className="btn ghost small"
+            onClick={() => api.downloadAnki().catch((err) => notify(err.message, 'error'))}
+          >
             Export to Anki
-          </a>
-          <small>Local · SQLite</small>
+          </button>
+          {enabled && session ? (
+            <>
+              <small className="sidebar-user" title={session.user?.email || ''}>
+                {session.user?.email || 'Signed in'}
+              </small>
+              <button type="button" className="btn ghost small" onClick={signOut}>
+                Sign out
+              </button>
+            </>
+          ) : (
+            <small>Local · SQLite</small>
+          )}
         </div>
       </aside>
 
@@ -190,7 +229,7 @@ export default function App() {
         {page === 'library' ? <Library onOpenLesson={openLesson} notify={notify} /> : null}
         {page === 'words' ? <Vocabulary onChanged={refreshStats} notify={notify} /> : null}
         {page === 'practice' ? <Practice onChanged={refreshStats} notify={notify} /> : null}
-        {page === 'stats' ? <Stats stats={stats} refreshStats={refreshStats} /> : null}
+        {page === 'stats' ? <Stats stats={stats} refreshStats={refreshStats} notify={notify} /> : null}
       </main>
 
       {toast ? (

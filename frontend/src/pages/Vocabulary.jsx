@@ -83,9 +83,13 @@ export default function Vocabulary({ onChanged, notify }) {
           <p className="page-sub">{words.length} words</p>
         </div>
         <div className="head-actions">
-          <a className="btn ghost small" href={api.ankiUrl} download="ru-reader-anki.txt">
+          <button
+            type="button"
+            className="btn ghost small"
+            onClick={() => api.downloadAnki().catch((err) => notify?.(err.message, 'error'))}
+          >
             Export Anki
-          </a>
+          </button>
         </div>
       </header>
 

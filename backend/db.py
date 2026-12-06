@@ -14,6 +14,7 @@ PRAGMA journal_mode=WAL;
 
 CREATE TABLE IF NOT EXISTS lessons (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id TEXT NOT NULL DEFAULT 'local',
     title TEXT NOT NULL,
     text TEXT NOT NULL,
     source_type TEXT NOT NULL DEFAULT 'text',
@@ -24,10 +25,12 @@ CREATE TABLE IF NOT EXISTS lessons (
     last_opened_at INTEGER,
     position INTEGER NOT NULL DEFAULT 0
 );
+CREATE INDEX IF NOT EXISTS idx_lessons_user ON lessons(user_id, last_opened_at);
 
 CREATE TABLE IF NOT EXISTS words (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    lemma TEXT NOT NULL UNIQUE,
+    user_id TEXT NOT NULL DEFAULT 'local',
+    lemma TEXT NOT NULL,
     surface TEXT,
     translation TEXT,
     grammar TEXT,
@@ -39,36 +42,40 @@ CREATE TABLE IF NOT EXISTS words (
     ease REAL NOT NULL DEFAULT 2.5,
     interval_days REAL NOT NULL DEFAULT 0,
     due_at INTEGER,
-    last_reviewed_at INTEGER
+    last_reviewed_at INTEGER,
+    UNIQUE (user_id, lemma)
 );
-CREATE INDEX IF NOT EXISTS idx_words_status ON words(status);
-CREATE INDEX IF NOT EXISTS idx_words_due ON words(due_at);
+CREATE INDEX IF NOT EXISTS idx_words_user_status ON words(user_id, status);
+CREATE INDEX IF NOT EXISTS idx_words_user_due ON words(user_id, due_at);
 
 CREATE TABLE IF NOT EXISTS contexts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id TEXT NOT NULL DEFAULT 'local',
     word_id INTEGER NOT NULL REFERENCES words(id) ON DELETE CASCADE,
     lesson_id INTEGER REFERENCES lessons(id) ON DELETE SET NULL,
     sentence TEXT NOT NULL,
     created_at INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_contexts_word ON contexts(word_id);
+CREATE INDEX IF NOT EXISTS idx_contexts_user_word ON contexts(word_id, created_at);
 
 CREATE TABLE IF NOT EXISTS reviews (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id TEXT NOT NULL DEFAULT 'local',
     word_id INTEGER NOT NULL REFERENCES words(id) ON DELETE CASCADE,
     grade INTEGER NOT NULL,
     interval_before REAL NOT NULL,
     interval_after REAL NOT NULL,
     reviewed_at INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_reviews_time ON reviews(reviewed_at);
+CREATE INDEX IF NOT EXISTS idx_reviews_user_time ON reviews(user_id, reviewed_at);
 
 CREATE TABLE IF NOT EXISTS translations (
+    user_id TEXT NOT NULL DEFAULT 'local',
     source TEXT NOT NULL,
     target_lang TEXT NOT NULL,
     result TEXT NOT NULL,
     created_at INTEGER NOT NULL,
-    PRIMARY KEY (source, target_lang)
+    PRIMARY KEY (user_id, source, target_lang)
 );
 
 CREATE TABLE IF NOT EXISTS dictionary_cache (
@@ -78,6 +85,38 @@ CREATE TABLE IF NOT EXISTS dictionary_cache (
     PRIMARY KEY (lemma)
 );
 """
+
+
+def _columns(conn, table):
+    return {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+
+
+def _migrate(conn):
+    cols = _columns(conn, "translations")
+    if "user_id" not in cols:
+        conn.executescript(
+            """
+            ALTER TABLE translations RENAME TO translations_old;
+            CREATE TABLE translations (
+                user_id TEXT NOT NULL DEFAULT 'local',
+                source TEXT NOT NULL,
+                target_lang TEXT NOT NULL,
+                result TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (user_id, source, target_lang)
+            );
+            INSERT INTO translations (user_id, source, target_lang, result, created_at)
+                SELECT 'local', source, target_lang, result, created_at FROM translations_old;
+            DROP TABLE translations_old;
+            """
+        )
+    for table in ("lessons", "words", "contexts", "reviews"):
+        if "user_id" not in _columns(conn, table):
+            conn.execute(
+                f"ALTER TABLE {table} ADD COLUMN user_id TEXT NOT NULL DEFAULT 'local'"
+            )
+    conn.commit()
+
 
 SEED_LESSONS = [
     (
@@ -120,12 +159,13 @@ def get_conn():
 def init_db():
     conn = get_conn()
     conn.executescript(SCHEMA)
+    _migrate(conn)
     conn.commit()
     if conn.execute("SELECT COUNT(*) AS c FROM lessons").fetchone()["c"] == 0:
         now = int(time.time())
         for title, text in SEED_LESSONS:
             conn.execute(
-                "INSERT INTO lessons (title, text, source_type, created_at) VALUES (?, ?, 'text', ?)",
+                "INSERT INTO lessons (user_id, title, text, source_type, created_at) VALUES ('local', ?, ?, 'text', ?)",
                 (title, text, now),
             )
         conn.commit()

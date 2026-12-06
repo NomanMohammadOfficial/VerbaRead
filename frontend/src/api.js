@@ -1,12 +1,25 @@
 const BASE = '/api'
 
+let accessToken = null
+
+export function setAccessToken(token) {
+  accessToken = token || null
+}
+
+function authHeaders() {
+  return accessToken ? { Authorization: `Bearer ${accessToken}` } : {}
+}
+
 async function request(path, options = {}) {
-  const init = { ...options }
+  const init = { ...options, headers: { ...authHeaders(), ...(options.headers || {}) } }
   if (init.body !== undefined && typeof init.body !== 'string') {
     init.body = JSON.stringify(init.body)
-    init.headers = { 'Content-Type': 'application/json', ...(init.headers || {}) }
+    init.headers = { 'Content-Type': 'application/json', ...init.headers }
   }
   const response = await fetch(`${BASE}${path}`, init)
+  if (response.status === 401 && typeof window !== 'undefined') {
+    window.dispatchEvent(new Event('auth:unauthorized'))
+  }
   if (!response.ok) {
     let message = `${response.status} ${response.statusText}`
     try {
@@ -58,5 +71,30 @@ export const api = {
   youtube: (url) => request(`/youtube${query({ url })}`),
   translate: (text, target = 'en') => request(`/translate${query({ text, target })}`),
   ttsUrl: (text, voice = 'ru-RU-SvetlanaNeural') => `${BASE}/tts${query({ text, voice })}`,
-  ankiUrl: `${BASE}/export/anki`,
+  me: () => request('/me'),
+  async downloadAnki() {
+    const response = await fetch(`${BASE}/export/anki`, { headers: authHeaders() })
+    if (response.status === 401 && typeof window !== 'undefined') {
+      window.dispatchEvent(new Event('auth:unauthorized'))
+    }
+    if (!response.ok) {
+      let message = `${response.status} ${response.statusText}`
+      try {
+        const data = await response.json()
+        if (typeof data?.detail === 'string') message = data.detail
+      } catch {
+        // keep status text
+      }
+      throw new Error(message)
+    }
+    const blob = await response.blob()
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = 'ru-reader-anki.txt'
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+    URL.revokeObjectURL(url)
+  },
 }

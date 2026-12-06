@@ -5,17 +5,19 @@ from typing import Literal
 from urllib.parse import quote
 
 import requests
-from fastapi import FastAPI, HTTPException, Response
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+from starlette.concurrency import run_in_threadpool
 
 try:
     import edge_tts
 except ImportError:
     edge_tts = None
 
+import auth
 import srs
 import store
 import transcripts
@@ -25,6 +27,40 @@ from nlp import analyze, cyrillic_ratio, tokenize
 from translate import translate
 
 app = FastAPI(title="RU Reader", version="1.0.0")
+
+PUBLIC_PATHS = {"/api/health", "/api/tts"}
+
+
+@app.middleware("http")
+async def auth_middleware(request: Request, call_next):
+    path = request.url.path
+    if (
+        not path.startswith("/api/")
+        or path in PUBLIC_PATHS
+        or request.method == "OPTIONS"
+    ):
+        return await call_next(request)
+
+    if not auth.ENABLED:
+        store.set_user_id(store.LOCAL_USER)
+        return await call_next(request)
+
+    header = request.headers.get("authorization", "")
+    token = header[7:].strip() if header.lower().startswith("bearer ") else ""
+    try:
+        user = await run_in_threadpool(auth.verify, token)
+    except auth.AuthError as exc:
+        return JSONResponse({"detail": str(exc)}, status_code=exc.status)
+
+    store.set_user_id(user["id"])
+    request.state.user = user
+    try:
+        await run_in_threadpool(store.ensure_seeded)
+    except store.StoreError as exc:
+        return JSONResponse({"detail": str(exc)}, status_code=500)
+    return await call_next(request)
+
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -136,6 +172,15 @@ def add_context(word_id: int, lesson_id: int | None, sentence: str | None):
 @app.get("/api/health")
 def health():
     return {"ok": True, "db": store.target(), "store": store.backend()}
+
+
+@app.get("/api/me")
+def me(request: Request):
+    user = getattr(request.state, "user", None) or {
+        "id": store.current_user_id(),
+        "email": None,
+    }
+    return {"id": user["id"], "email": user.get("email"), "auth": auth.ENABLED}
 
 
 @app.get("/api/lessons")
@@ -351,9 +396,10 @@ def list_words(
     limit = max(1, min(2000, int(limit)))
     due_ts = store.now() if due else None
     words = store.word_query(status=status, q=q, due=due_ts, limit=limit)
+    counts = store.context_counts([word["id"] for word in words])
     for word in words:
         word["due_label"] = srs.label(word["interval_days"]) if word.get("due_at") else "new"
-        word["context_count"] = store.context_count(word["id"])
+        word["context_count"] = counts.get(word["id"], 0)
     return words
 
 
@@ -396,10 +442,10 @@ def delete_word(word_id: int):
 def practice_due(limit: int = 20):
     limit = max(1, min(100, int(limit)))
     words = store.word_due()[:limit]
+    latest = store.context_latest_many([word["id"] for word in words])
     ts = store.now()
     for word in words:
-        sentence = store.context_latest(word["id"])
-        word["context"] = sentence
+        word["context"] = latest.get(word["id"])
         word["options"] = {
             str(grade): srs.label(srs.schedule(word, grade, ts)["interval_days"])
             for grade in (1, 2, 3, 4)
@@ -522,13 +568,14 @@ def youtube(url: str):
 @app.get("/api/export/anki")
 def export_anki():
     words = store.word_all()
+    latest = store.context_latest_many([word["id"] for word in words])
     lines = [
         "#separator:tab",
         "#html:true",
         "#columns:Word\tTranslation\tContext\tGrammar\tStatus",
     ]
     for word in words:
-        sentence = store.context_latest(word["id"]) or ""
+        sentence = latest.get(word["id"]) or ""
         lines.append(
             "\t".join(
                 [
