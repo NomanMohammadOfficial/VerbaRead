@@ -90,12 +90,27 @@ class LessonIn(BaseModel):
     youtube_url: str | None = None
     audio_url: str | None = None
     cues: list[dict] | None = None
+    folder_id: str | None = None
 
 
 class LessonPatch(BaseModel):
     title: str | None = None
     position: int | None = None
     touched: bool = False
+
+
+class FolderIn(BaseModel):
+    name: str
+    color: int | None = 0
+
+
+class FolderPatch(BaseModel):
+    name: str | None = None
+    color: int | None = None
+
+
+class FolderAssign(BaseModel):
+    folder_id: str | None = None
 
 
 class LookupIn(BaseModel):
@@ -240,6 +255,8 @@ def create_lesson(body: LessonIn):
     title = (body.title or "").strip() or ("YouTube lesson" if source_type == "youtube" else text[:48] + ("…" if len(text) > 48 else ""))
     cues_json = json.dumps(cues, ensure_ascii=False) if cues else None
     lesson = store.lesson_create(title, text, source_type, video, body.audio_url, cues_json)
+    if body.folder_id:
+        store.folder_assign(lesson["id"], body.folder_id)
     return {"id": lesson["id"], "title": title, "source_type": source_type, "youtube_id": video, "cues": len(cues or [])}
 
 
@@ -271,6 +288,52 @@ def delete_lesson(lesson_id: int):
     lesson_or_404(lesson_id)
     store.lesson_delete(lesson_id)
     return {"ok": True}
+
+
+@app.get("/api/folders")
+def list_folders():
+    return store.folder_list()
+
+
+@app.post("/api/folders", status_code=201)
+def create_folder(body: FolderIn):
+    name = (body.name or "").strip()
+    if not name:
+        raise HTTPException(status_code=422, detail="Folder name is empty")
+    color = max(0, min(5, int(body.color or 0)))
+    return store.folder_create(name, color)
+
+
+@app.patch("/api/folders/{folder_id}")
+def update_folder(folder_id: str, body: FolderPatch):
+    folder = store.folder_get(folder_id)
+    if not folder:
+        raise HTTPException(status_code=404, detail="Folder not found")
+    fields = {}
+    if body.name is not None:
+        name = body.name.strip()
+        if not name:
+            raise HTTPException(status_code=422, detail="Folder name is empty")
+        fields["name"] = name
+    if body.color is not None:
+        fields["color"] = max(0, min(5, int(body.color)))
+    updated = store.folder_update(folder_id, **fields)
+    return updated or folder
+
+
+@app.delete("/api/folders/{folder_id}")
+def delete_folder(folder_id: str):
+    if not store.folder_get(folder_id):
+        raise HTTPException(status_code=404, detail="Folder not found")
+    store.folder_delete(folder_id)
+    return {"ok": True}
+
+
+@app.patch("/api/lessons/{lesson_id}/folder")
+def assign_lesson_folder(lesson_id: int, body: FolderAssign):
+    lesson_or_404(lesson_id)
+    store.folder_assign(lesson_id, body.folder_id)
+    return {"ok": True, "folder_id": body.folder_id}
 
 
 @app.get("/api/lessons/{lesson_id}/reader")

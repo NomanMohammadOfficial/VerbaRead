@@ -161,14 +161,6 @@ def init_db():
     conn.executescript(SCHEMA)
     _migrate(conn)
     conn.commit()
-    if conn.execute("SELECT COUNT(*) AS c FROM lessons").fetchone()["c"] == 0:
-        now = int(time.time())
-        for title, text in SEED_LESSONS:
-            conn.execute(
-                "INSERT INTO lessons (user_id, title, text, source_type, created_at) VALUES ('local', ?, ?, 'text', ?)",
-                (title, text, now),
-            )
-        conn.commit()
 
 
 def rows(sql, params=()):

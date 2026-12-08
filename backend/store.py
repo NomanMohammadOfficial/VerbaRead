@@ -3,11 +3,13 @@ import json
 import os
 import threading
 import time
+import uuid
 
 import requests
 from dotenv import load_dotenv
 
 import db
+import seed_data
 
 load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
 
@@ -216,6 +218,7 @@ def lesson_delete(lesson_id):
         _rest("DELETE", "lessons", params)
     else:
         db.execute("DELETE FROM lessons WHERE user_id = ? AND id = ?", (_uid(), lesson_id))
+    folder_detach(lesson_id)
 
 
 def lesson_total():
@@ -644,6 +647,140 @@ def dictionary_put(lemma, payload):
         )
 
 
+FOLDER_SOURCE = "vr:folders"
+
+
+def _folder_from_row(row):
+    try:
+        data = json.loads(row.get("result") or "{}")
+    except (TypeError, ValueError):
+        data = {}
+    lesson_ids = []
+    for value in data.get("lesson_ids") or []:
+        try:
+            lesson_ids.append(int(value))
+        except (TypeError, ValueError):
+            continue
+    return {
+        "id": str(row.get("target_lang") or ""),
+        "name": data.get("name") or "",
+        "color": int(data.get("color") or 0),
+        "lesson_ids": lesson_ids,
+        "created_at": int(row.get("created_at") or 0),
+    }
+
+
+def folder_list():
+    if REMOTE:
+        rows = _fetch("translations", _scoped({
+            "select": "target_lang,result,created_at",
+            "source": f"eq.{FOLDER_SOURCE}",
+            "order": "created_at.asc",
+        }))
+    else:
+        rows = db.rows(
+            "SELECT target_lang, result, created_at FROM translations WHERE user_id = ? AND source = ? ORDER BY created_at ASC",
+            (_uid(), FOLDER_SOURCE),
+        )
+    return [_folder_from_row(row) for row in rows]
+
+
+def folder_get(folder_id):
+    target = str(folder_id)
+    for folder in folder_list():
+        if folder["id"] == target:
+            return folder
+    return None
+
+
+def _folder_write(folder):
+    result = json.dumps(
+        {
+            "name": folder.get("name") or "",
+            "color": int(folder.get("color") or 0),
+            "lesson_ids": [int(i) for i in folder.get("lesson_ids") or []],
+        },
+        ensure_ascii=False,
+    )
+    created = int(folder.get("created_at") or now())
+    if REMOTE:
+        payload = _payload({
+            "source": FOLDER_SOURCE,
+            "target_lang": folder["id"],
+            "result": result,
+            "created_at": created,
+        })
+        _rest(
+            "POST",
+            "translations",
+            payload=payload,
+            prefer="resolution=merge-duplicates,return=minimal",
+        )
+    else:
+        db.execute(
+            "INSERT OR REPLACE INTO translations (user_id, source, target_lang, result, created_at) VALUES (?, ?, ?, ?, ?)",
+            (_uid(), FOLDER_SOURCE, folder["id"], result, created),
+        )
+
+
+def folder_create(name, color=0):
+    folder = {
+        "id": uuid.uuid4().hex,
+        "name": name,
+        "color": int(color or 0),
+        "lesson_ids": [],
+        "created_at": now(),
+    }
+    _folder_write(folder)
+    return folder
+
+
+def folder_update(folder_id, name=None, color=None):
+    folder = folder_get(folder_id)
+    if not folder:
+        return None
+    if name is not None:
+        folder["name"] = name
+    if color is not None:
+        folder["color"] = int(color)
+    _folder_write(folder)
+    return folder
+
+
+def folder_delete(folder_id):
+    if REMOTE:
+        params = _scoped({"source": f"eq.{FOLDER_SOURCE}", "target_lang": f"eq.{folder_id}"})
+        _rest("DELETE", "translations", params)
+    else:
+        db.execute(
+            "DELETE FROM translations WHERE user_id = ? AND source = ? AND target_lang = ?",
+            (_uid(), FOLDER_SOURCE, folder_id),
+        )
+
+
+def folder_assign(lesson_id, folder_id):
+    lesson_id = int(lesson_id)
+    target = str(folder_id) if folder_id else None
+    for folder in folder_list():
+        has = lesson_id in folder["lesson_ids"]
+        if folder["id"] == target:
+            if not has:
+                folder["lesson_ids"].append(lesson_id)
+                _folder_write(folder)
+        elif has:
+            folder["lesson_ids"] = [i for i in folder["lesson_ids"] if i != lesson_id]
+            _folder_write(folder)
+    return folder_get(target) if target else None
+
+
+def folder_detach(lesson_id):
+    lesson_id = int(lesson_id)
+    for folder in folder_list():
+        if lesson_id in folder["lesson_ids"]:
+            folder["lesson_ids"] = [i for i in folder["lesson_ids"] if i != lesson_id]
+            _folder_write(folder)
+
+
 def ensure_seeded():
     uid = _uid()
     if uid in _seeded:
@@ -657,6 +794,15 @@ def ensure_seeded():
                 return
             for title, text in db.SEED_LESSONS:
                 lesson_create(title, text, "text")
+            for item in seed_data.YOUTUBE_SEED_LESSONS:
+                lesson_create(
+                    item["title"],
+                    item["text"],
+                    "youtube",
+                    item["youtube_id"],
+                    None,
+                    item["cues_json"],
+                )
             _seeded.add(uid)
         except StoreError:
             raise
@@ -688,3 +834,4 @@ def init():
                 "SQLite under /tmp; data will not persist across deployments or instances."
             )
         db.init_db()
+        ensure_seeded()

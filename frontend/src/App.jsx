@@ -110,7 +110,22 @@ function AppShell() {
   const [lessonId, setLessonId] = useState(initialRoute.lessonId)
   const [stats, setStats] = useState(null)
   const [toast, setToast] = useState(null)
+  const [navOpen, setNavOpen] = useState(() => {
+    try {
+      return window.localStorage.getItem('vr:nav') !== 'closed'
+    } catch {
+      return true
+    }
+  })
   const timerRef = useRef(null)
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('vr:nav', navOpen ? 'open' : 'closed')
+    } catch {
+      // ignore storage failures
+    }
+  }, [navOpen])
 
   useEffect(() => {
     const onPopState = () => {
@@ -151,6 +166,17 @@ function AppShell() {
     updateBrowserUrl(next)
   }
 
+  function goNav(next) {
+    if (next === 'library') {
+      try {
+        window.sessionStorage.removeItem('vr:folder')
+      } catch {
+        // ignore storage failures
+      }
+    }
+    go(next)
+  }
+
   const activePage = page === 'reader' && !lessonId ? 'library' : page
   const due = stats?.due || 0
 
@@ -167,51 +193,72 @@ function AppShell() {
   }
 
   return (
-    <div className="app-shell">
-      <aside className="sidebar">
-        <div className="brand">
-          <span className="brand-mark">РУ</span>
-          <span>
-            <strong>Russian reader</strong>
-            <small>Read · tap · remember</small>
-          </span>
-        </div>
-        <nav className="nav">
-          {NAV.map((item) => (
+    <div className={`app-shell${navOpen ? '' : ' nav-collapsed'}`}>
+      {navOpen ? (
+        <aside className="sidebar">
+          <div className="brand">
+            <span className="brand-mark">РУ</span>
+            <span>
+              <strong>Russian reader</strong>
+              <small>Read · tap · remember</small>
+            </span>
             <button
-              key={item.id}
               type="button"
-              className={`nav-item${activePage === item.id ? ' active' : ''}`}
-              onClick={() => go(item.id)}
+              className="sidebar-toggle"
+              onClick={() => setNavOpen(false)}
+              aria-label="Hide sidebar"
+              title="Hide sidebar"
             >
-              <Icon name={item.icon} />
-              <span>{item.label}</span>
-              {item.id === 'practice' && due > 0 ? <span className="nav-badge">{due}</span> : null}
+              ‹
             </button>
-          ))}
-        </nav>
-        <div className="sidebar-foot">
-          <button
-            type="button"
-            className="btn ghost small"
-            onClick={() => api.downloadAnki().catch((err) => notify(err.message, 'error'))}
-          >
-            Export to Anki
-          </button>
-          {enabled && session ? (
-            <>
-              <small className="sidebar-user" title={session.user?.email || ''}>
-                {session.user?.email || 'Signed in'}
-              </small>
-              <button type="button" className="btn ghost small" onClick={signOut}>
-                Sign out
+          </div>
+          <nav className="nav">
+            {NAV.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                className={`nav-item${activePage === item.id ? ' active' : ''}`}
+                onClick={() => goNav(item.id)}
+              >
+                <Icon name={item.icon} />
+                <span>{item.label}</span>
+                {item.id === 'practice' && due > 0 ? <span className="nav-badge">{due}</span> : null}
               </button>
-            </>
-          ) : (
-            <small>Local · SQLite</small>
-          )}
-        </div>
-      </aside>
+            ))}
+          </nav>
+          <div className="sidebar-foot">
+            <button
+              type="button"
+              className="btn ghost small"
+              onClick={() => api.downloadAnki().catch((err) => notify(err.message, 'error'))}
+            >
+              Export to Anki
+            </button>
+            {enabled && session ? (
+              <>
+                <small className="sidebar-user" title={session.user?.email || ''}>
+                  {session.user?.email || 'Signed in'}
+                </small>
+                <button type="button" className="btn ghost small" onClick={signOut}>
+                  Sign out
+                </button>
+              </>
+            ) : (
+              <small>Local · SQLite</small>
+            )}
+          </div>
+        </aside>
+      ) : (
+        <button
+          type="button"
+          className="sidebar-open"
+          onClick={() => setNavOpen(true)}
+          aria-label="Show sidebar"
+          title="Show sidebar"
+        >
+          ☰
+        </button>
+      )}
 
       <main className="main">
         {page === 'reader' && lessonId ? (

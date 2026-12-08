@@ -56,6 +56,12 @@ export const api = {
   getLesson: (id) => request(`/lessons/${id}`),
   patchLesson: (id, body) => request(`/lessons/${id}`, { method: 'PATCH', body }),
   deleteLesson: (id) => request(`/lessons/${id}`, { method: 'DELETE' }),
+  assignLessonFolder: (id, folderId) =>
+    request(`/lessons/${id}/folder`, { method: 'PATCH', body: { folder_id: folderId } }),
+  folders: () => request('/folders'),
+  createFolder: (body) => request('/folders', { method: 'POST', body }),
+  patchFolder: (id, body) => request(`/folders/${id}`, { method: 'PATCH', body }),
+  deleteFolder: (id) => request(`/folders/${id}`, { method: 'DELETE' }),
   reader: (id) => request(`/lessons/${id}/reader`),
   lookup: (body) => request('/lookup', { method: 'POST', body }),
   dictionary: (word, cache = true) => request(`/dictionary${query({ word, cache })}`),

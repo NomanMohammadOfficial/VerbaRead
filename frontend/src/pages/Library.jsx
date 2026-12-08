@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { api } from '../api.js'
 
 function timeAgo(seconds) {
@@ -11,8 +11,17 @@ function timeAgo(seconds) {
   return new Date(Number(seconds) * 1000).toLocaleDateString()
 }
 
+function FolderIcon() {
+  return (
+    <svg viewBox="0 0 48 40" aria-hidden="true" focusable="false">
+      <path d="M4.5 12.5c0-2.2 1.8-4 4-4h9.6c1.1 0 2.2.5 3 1.3l2.3 2.2h15.6c2.2 0 4 1.8 4 4v16.5c0 2.2-1.8 4-4 4H8.5c-2.2 0-4-1.8-4-4V12.5z" />
+    </svg>
+  )
+}
+
 export default function Library({ onOpenLesson, notify }) {
   const [lessons, setLessons] = useState([])
+  const [folders, setFolders] = useState([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [tab, setTab] = useState('text')
@@ -24,12 +33,35 @@ export default function Library({ onOpenLesson, notify }) {
   const [fetching, setFetching] = useState(false)
   const [saving, setSaving] = useState(false)
   const [manualText, setManualText] = useState('')
+  const [currentFolderId, setCurrentFolderId] = useState(() => {
+    try {
+      return window.sessionStorage.getItem('vr:folder') || null
+    } catch {
+      return null
+    }
+  })
+  const [creatingFolder, setCreatingFolder] = useState(false)
+  const [newFolderName, setNewFolderName] = useState('')
+
+  useEffect(() => {
+    try {
+      if (currentFolderId) window.sessionStorage.setItem('vr:folder', currentFolderId)
+      else window.sessionStorage.removeItem('vr:folder')
+    } catch {
+      // ignore storage failures
+    }
+  }, [currentFolderId])
 
   const load = useCallback(async () => {
     setError('')
     try {
       const data = await api.lessons()
       setLessons(data)
+      try {
+        setFolders(await api.folders())
+      } catch {
+        setFolders([])
+      }
     } catch (err) {
       setError(err.message)
     } finally {
@@ -40,6 +72,32 @@ export default function Library({ onOpenLesson, notify }) {
   useEffect(() => {
     load()
   }, [load])
+
+  const lessonIds = useMemo(() => new Set(lessons.map((lesson) => Number(lesson.id))), [lessons])
+
+  const folderOf = useMemo(() => {
+    const map = new Map()
+    for (const folder of folders) {
+      for (const id of folder.lesson_ids || []) {
+        const numeric = Number(id)
+        if (lessonIds.has(numeric)) map.set(numeric, folder.id)
+      }
+    }
+    return map
+  }, [folders, lessonIds])
+
+  const currentFolder = folders.find((folder) => folder.id === currentFolderId) || null
+
+  const visibleLessons = useMemo(() => {
+    if (currentFolder) {
+      return lessons.filter((lesson) => folderOf.get(Number(lesson.id)) === currentFolder.id)
+    }
+    return lessons.filter((lesson) => !folderOf.has(Number(lesson.id)))
+  }, [lessons, folderOf, currentFolder])
+
+  function folderCount(folder) {
+    return (folder.lesson_ids || []).filter((id) => lessonIds.has(Number(id))).length
+  }
 
   async function fetchTranscript() {
     if (!url.trim()) {
@@ -71,6 +129,7 @@ export default function Library({ onOpenLesson, notify }) {
       return
     }
     const body = { title: title.trim() }
+    if (currentFolder) body.folder_id = currentFolder.id
     if (tab === 'youtube') {
       if (!url.trim()) {
         notify('Paste a YouTube link', 'error')
@@ -127,14 +186,94 @@ export default function Library({ onOpenLesson, notify }) {
     }
   }
 
+  async function submitFolder(event) {
+    event.preventDefault()
+    const name = newFolderName.trim()
+    if (!name) {
+      notify('Name the folder', 'error')
+      return
+    }
+    try {
+      await api.createFolder({ name, color: folders.length % 6 })
+      setNewFolderName('')
+      setCreatingFolder(false)
+      await load()
+      notify('Folder created')
+    } catch (err) {
+      notify(err.message, 'error')
+    }
+  }
+
+  async function renameFolder(folder) {
+    const name = window.prompt('Folder name', folder.name)
+    if (name === null) return
+    const trimmed = name.trim()
+    if (!trimmed || trimmed === folder.name) return
+    try {
+      await api.patchFolder(folder.id, { name: trimmed })
+      await load()
+      notify('Folder renamed')
+    } catch (err) {
+      notify(err.message, 'error')
+    }
+  }
+
+  async function deleteFolder(folder) {
+    if (!window.confirm(`Delete “${folder.name}”? Lessons inside are kept.`)) return
+    try {
+      await api.deleteFolder(folder.id)
+      if (currentFolderId === folder.id) setCurrentFolderId(null)
+      await load()
+      notify('Folder deleted')
+    } catch (err) {
+      notify(err.message, 'error')
+    }
+  }
+
+  async function moveLesson(lessonId, folderId) {
+    try {
+      await api.assignLessonFolder(lessonId, folderId || null)
+      await load()
+      notify(folderId ? 'Moved to folder' : 'Removed from folder')
+    } catch (err) {
+      notify(err.message, 'error')
+    }
+  }
+
+  const showFolderGrid = !currentFolder
+  const atRoot = !currentFolder
+  const nothingAtAll = !loading && !error && lessons.length === 0 && folders.length === 0
+
   return (
     <div className="page">
       <header className="page-head">
         <div>
-          <h1 className="page-title">Library</h1>
-          <p className="page-sub">{lessons.length} lessons · tap a word to save it</p>
+          {currentFolder ? (
+            <div className="crumb">
+              <button type="button" className="crumb-link" onClick={() => setCurrentFolderId(null)}>
+                Library
+              </button>
+              <span aria-hidden="true">/</span>
+              <span>{currentFolder.name}</span>
+            </div>
+          ) : null}
+          <h1 className="page-title">{currentFolder ? currentFolder.name : 'Library'}</h1>
+          <p className="page-sub">
+            {currentFolder
+              ? `${visibleLessons.length} ${visibleLessons.length === 1 ? 'lesson' : 'lessons'} · tap a word to save it`
+              : `${lessons.length} lessons · ${folders.length} ${folders.length === 1 ? 'folder' : 'folders'}`}
+          </p>
         </div>
         <div className="head-actions">
+          {atRoot ? (
+            <button type="button" className="btn primary small" onClick={() => setCreatingFolder(true)}>
+              New folder
+            </button>
+          ) : (
+            <button type="button" className="btn ghost small" onClick={() => setCurrentFolderId(null)}>
+              ← Library
+            </button>
+          )}
           <button type="button" className="btn ghost small" onClick={load}>
             Refresh
           </button>
@@ -162,6 +301,10 @@ export default function Library({ onOpenLesson, notify }) {
             YouTube
           </button>
         </div>
+
+        {currentFolder ? (
+          <p className="hint-inline">Adding to “{currentFolder.name}”</p>
+        ) : null}
 
         <label className="field">
           <span className="field-label">Title</span>
@@ -248,13 +391,90 @@ export default function Library({ onOpenLesson, notify }) {
       {loading ? <div className="state-card">Loading lessons…</div> : null}
       {!loading && error ? <div className="state-card hint error">{error}</div> : null}
 
-      {!loading && !error && lessons.length === 0 ? (
+      {nothingAtAll ? (
         <div className="state-card">No lessons yet. Paste Russian text or a YouTube link above.</div>
       ) : null}
 
+      {showFolderGrid ? (
+        <section className="folder-section">
+          <div className="folder-grid">
+            {folders.map((folder) => (
+              <article key={folder.id} className="folder-card">
+                <button type="button" className="folder-open" onClick={() => setCurrentFolderId(folder.id)}>
+                  <span className={`folder-icon fc-${(Number(folder.color) || 0) % 6}`}>
+                    <FolderIcon />
+                  </span>
+                  <span className="folder-text">
+                    <span className="folder-name">{folder.name}</span>
+                    <span className="folder-count">
+                      {folderCount(folder)} {folderCount(folder) === 1 ? 'lesson' : 'lessons'}
+                    </span>
+                  </span>
+                </button>
+                <div className="folder-tools">
+                  <button type="button" className="btn ghost small" onClick={() => renameFolder(folder)}>
+                    Rename
+                  </button>
+                  <button type="button" className="btn danger ghost small" onClick={() => deleteFolder(folder)}>
+                    Delete
+                  </button>
+                </div>
+              </article>
+            ))}
+
+            {creatingFolder ? (
+              <form className="folder-card folder-new" onSubmit={submitFolder}>
+                <input
+                  className="input"
+                  autoFocus
+                  placeholder="Folder name"
+                  value={newFolderName}
+                  onChange={(event) => setNewFolderName(event.target.value)}
+                />
+                <div className="folder-new-actions">
+                  <button type="submit" className="btn primary small" disabled={!newFolderName.trim()}>
+                    Create
+                  </button>
+                  <button
+                    type="button"
+                    className="btn ghost small"
+                    onClick={() => {
+                      setCreatingFolder(false)
+                      setNewFolderName('')
+                    }}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </form>
+            ) : (
+              <button type="button" className="folder-card folder-add" onClick={() => setCreatingFolder(true)}>
+                <span className="folder-add-plus" aria-hidden="true">
+                  +
+                </span>
+                <span className="folder-add-label">New folder</span>
+              </button>
+            )}
+          </div>
+        </section>
+      ) : null}
+
+      {atRoot && folders.length > 0 && visibleLessons.length > 0 ? (
+        <div className="list-heading">Unfiled</div>
+      ) : null}
+
+      {!loading && !error && !nothingAtAll && visibleLessons.length === 0 ? (
+        <div className="state-card">
+          {currentFolder
+            ? 'No lessons in this folder yet. Add one above or move lessons from another folder.'
+            : 'No unfiled lessons. Open a folder to see its lessons.'}
+        </div>
+      ) : null}
+
       <div className="lesson-list">
-        {lessons.map((lesson) => {
+        {visibleLessons.map((lesson) => {
           const pct = Math.round((lesson.knownWords / Math.max(1, lesson.uniqueWords)) * 100)
+          const folderValue = folderOf.get(Number(lesson.id)) || ''
           return (
             <article key={lesson.id} className="card lesson-card">
               <div className="lesson-top">
@@ -267,6 +487,19 @@ export default function Library({ onOpenLesson, notify }) {
                   <span className={`badge${lesson.source_type === 'youtube' ? ' video' : ''}`}>
                     {lesson.source_type === 'youtube' ? 'video' : 'text'}
                   </span>
+                  <select
+                    className="select folder-select"
+                    aria-label={`Move ${lesson.title} to a folder`}
+                    value={folderValue}
+                    onChange={(event) => moveLesson(lesson.id, event.target.value || null)}
+                  >
+                    <option value="">No folder</option>
+                    {folders.map((folder) => (
+                      <option key={folder.id} value={folder.id}>
+                        {folder.name}
+                      </option>
+                    ))}
+                  </select>
                   <button type="button" className="btn ghost small" onClick={() => onOpenLesson(lesson.id)}>
                     Read
                   </button>

@@ -1,4 +1,4 @@
-/* Reader layout: fixed viewport; video sticks at the top; only the text area scrolls. */
+/* Reader layout: fixed viewport; video/controls stay above; only the text area scrolls. */
 
 .page.reader-page,
 .reader-page {
@@ -13,9 +13,14 @@
 .reader-grid {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 340px;
+  align-items: stretch;
   gap: 20px;
   flex: 1;
   min-height: 0;
+}
+
+.reader-grid > .word-panel {
+  align-self: start;
 }
 
 .reader-main {
@@ -25,8 +30,12 @@
   min-width: 0;
   min-height: 0;
   height: 100%;
-  overflow-y: auto;
-  overflow-x: hidden;
+  overflow: hidden;
+}
+
+/* Everything except the article keeps its natural size so nothing overlaps. */
+.reader-main > :not(.reader-text) {
+  flex-shrink: 0;
 }
 
 .reader-main::-webkit-scrollbar {
@@ -47,10 +56,9 @@
   background: #555;
 }
 
+/* The video is a normal flex child above the text; it never overlays the text. */
 .media-frame.fixed {
-  position: sticky;
-  top: 0;
-  z-index: 100;
+  position: static;
   flex-shrink: 0;
   border: 1px solid var(--border-soft);
   border-radius: var(--radius);
@@ -61,9 +69,7 @@
 
 .yt-host {
   width: 100%;
-  aspect-ratio: 16 / 9;
-  min-height: 240px;
-  max-height: 420px;
+  height: clamp(190px, 34vh, 380px);
 }
 
 .yt-host iframe {
@@ -78,9 +84,47 @@
   flex-shrink: 0;
 }
 
+/* Only the lesson text scrolls, inside its own box. */
 .reader-text.scrollable {
+  flex: 1 1 auto;
   min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
   padding: 20px;
-  margin-top: 20px;
-  margin-bottom: 10px;
+  margin: 0;
+}
+
+.reader-text.scrollable::-webkit-scrollbar {
+  width: 8px;
+}
+
+.reader-text.scrollable::-webkit-scrollbar-thumb {
+  background: #888;
+  border-radius: 4px;
+}
+
+/* On narrower screens drop the fixed-height layout and let the page scroll. */
+@media (max-width: 1100px) {
+  .page.reader-page,
+  .reader-page {
+    height: auto;
+    max-height: none;
+    overflow: visible;
+    padding: 16px 16px 48px;
+  }
+
+  .reader-grid {
+    display: block;
+  }
+
+  .reader-main {
+    height: auto;
+    overflow: visible;
+  }
+
+  .reader-text.scrollable {
+    flex: none;
+    overflow: visible;
+    max-height: none;
+  }
 }

@@ -43,7 +43,10 @@ export default function Reader({ lessonId, onBack, onChanged, notify }) {
   const rateRef = useRef(1)
   const charPosRef = useRef(0)
   const anchorRef = useRef({ char: 0, time: 0 })
+  const wordEndRef = useRef(0)
+  const lastBoundaryAtRef = useRef(0)
   const activeElRef = useRef(null)
+  const textScrollRef = useRef(null)
   const playerRef = useRef(null)
   const playerReadyRef = useRef(false)
   const hostRef = useRef(null)
@@ -122,6 +125,28 @@ export default function Reader({ lessonId, onBack, onChanged, notify }) {
     setActiveIndex(slots[clamped])
   }, [])
 
+  const wordEndForChar = useCallback((char) => {
+    const list = tokensRef.current
+    for (let index = 0; index < list.length; index += 1) {
+      const token = list[index]
+      if (token.kind === 'word' && char >= token.start && char < token.end) return token.end
+    }
+    for (let index = 0; index < list.length; index += 1) {
+      const token = list[index]
+      if (token.kind === 'word' && token.start >= char) return token.end
+    }
+    return char
+  }, [])
+
+  const wordStartForChar = useCallback((char) => {
+    const list = tokensRef.current
+    for (let index = 0; index < list.length; index += 1) {
+      const token = list[index]
+      if (token.kind === 'word' && char < token.end) return token.start
+    }
+    return char
+  }, [])
+
   const highlightAtTime = useCallback(
     (time) => {
       const ordinal = ordinalAtTime(cueRangesRef.current, time)
@@ -176,6 +201,8 @@ export default function Reader({ lessonId, onBack, onChanged, notify }) {
       utterance.rate = rateRef.current
       charPosRef.current = start
       anchorRef.current = { char: start, time: performance.now() }
+      wordEndRef.current = wordEndForChar(start)
+      lastBoundaryAtRef.current = performance.now()
       utterRef.current = utterance
       pausedRef.current = false
       utterance.onboundary = (event) => {
@@ -183,6 +210,8 @@ export default function Reader({ lessonId, onBack, onChanged, notify }) {
         const char = start + (event.charIndex || 0)
         charPosRef.current = char
         anchorRef.current = { char, time: performance.now() }
+        wordEndRef.current = wordEndForChar(char)
+        lastBoundaryAtRef.current = performance.now()
         setActiveAtChar(char)
       }
       utterance.onend = () => {
@@ -208,7 +237,7 @@ export default function Reader({ lessonId, onBack, onChanged, notify }) {
       setMediaError('')
       window.speechSynthesis.speak(utterance)
     },
-    [setActiveAtChar],
+    [setActiveAtChar, wordEndForChar],
   )
 
   useEffect(() => {
@@ -282,9 +311,15 @@ export default function Reader({ lessonId, onBack, onChanged, notify }) {
     if (mode === 'tts') {
       const timer = setInterval(() => {
         const anchor = anchorRef.current
-        const elapsed = (performance.now() - anchor.time) / 1000
-        const estimated = anchor.char + elapsed * CPS * rateRef.current
+        const nowTs = performance.now()
+        const elapsed = (nowTs - anchor.time) / 1000
+        let estimated = anchor.char + elapsed * CPS * rateRef.current
+        const wordEnd = wordEndRef.current
+        if (wordEnd > anchor.char && nowTs - lastBoundaryAtRef.current < 2500) {
+          estimated = Math.min(estimated, wordEnd - 0.001)
+        }
         if (estimated >= textRef.current.length) return
+        charPosRef.current = estimated
         setActiveAtChar(estimated)
       }, 160)
       return () => clearInterval(timer)
@@ -294,15 +329,34 @@ export default function Reader({ lessonId, onBack, onChanged, notify }) {
 
   useEffect(() => {
     if (!playing || activeIndex < 0) return
-    const textContainer = document.querySelector('.reader-text.scrollable')
-    if (textContainer && activeElRef.current) {
-      const containerRect = textContainer.getBoundingClientRect()
-      const elementRect = activeElRef.current.getBoundingClientRect()
+    const container = textScrollRef.current
+    const element = activeElRef.current
+    if (!container || !element) return
 
-      // Only scroll if element is outside the visible area
-      if (elementRect.top < containerRect.top || elementRect.bottom > containerRect.bottom) {
-        activeElRef.current.scrollIntoView({ block: 'center', behavior: 'smooth' })
-      }
+    const cRect = container.getBoundingClientRect()
+    const eRect = element.getBoundingClientRect()
+
+    // The text has its own scrollbox: follow the active line in the lower third
+    // and only nudge when it leaves that band, so preceding lines stay visible.
+    if (container.scrollHeight > container.clientHeight + 2) {
+      const topLimit = cRect.top + 32
+      const bottomLimit = cRect.bottom - Math.min(110, cRect.height * 0.24)
+      if (eRect.top >= topLimit && eRect.bottom <= bottomLimit) return
+      const above = eRect.top < topLimit
+      const target = cRect.height * (above ? 0.16 : 0.68)
+      container.scrollTo({
+        top: container.scrollTop + (eRect.top - cRect.top) - target,
+        behavior: 'smooth',
+      })
+      return
+    }
+
+    // Narrow screens fall back to page scrolling.
+    const vh = window.innerHeight
+    if (eRect.bottom > vh - 110) {
+      window.scrollTo({ top: window.scrollY + eRect.top - vh * 0.42, behavior: 'smooth' })
+    } else if (eRect.top < 90) {
+      window.scrollTo({ top: window.scrollY + eRect.top - 130, behavior: 'smooth' })
     }
   }, [activeIndex, playing])
 
@@ -354,18 +408,15 @@ export default function Reader({ lessonId, onBack, onChanged, notify }) {
       setMediaError('This browser has no speech synthesis')
       return
     }
-    if (utterRef.current && pausedRef.current) {
+    if (pausedRef.current) {
       pausedRef.current = false
-      anchorRef.current = { char: charPosRef.current, time: performance.now() }
-      playingRef.current = true
-      setPlaying(true)
-      synth.resume()
+      speakRange(wordStartForChar(charPosRef.current), textRef.current.length)
       return
     }
     const text = textRef.current
-    const from = charPosRef.current >= text.length ? 0 : charPosRef.current
+    const from = charPosRef.current >= text.length ? 0 : wordStartForChar(charPosRef.current)
     speakRange(from, text.length)
-  }, [mode, speakRange])
+  }, [mode, speakRange, wordStartForChar])
 
   function pause() {
     if (mode === 'youtube') {
@@ -378,8 +429,12 @@ export default function Reader({ lessonId, onBack, onChanged, notify }) {
       return
     }
     if (!playingRef.current) return
+    charPosRef.current = wordStartForChar(charPosRef.current)
     pausedRef.current = true
-    if (typeof window !== 'undefined' && window.speechSynthesis) window.speechSynthesis.pause()
+    if (typeof window !== 'undefined' && window.speechSynthesis) {
+      utterRef.current = null
+      window.speechSynthesis.cancel()
+    }
     playingRef.current = false
     setPlaying(false)
   }
@@ -420,7 +475,7 @@ export default function Reader({ lessonId, onBack, onChanged, notify }) {
       if (audioRef.current) audioRef.current.playbackRate = value
       return
     }
-    if (playingRef.current) speakRange(charPosRef.current, textRef.current.length)
+    if (playingRef.current) speakRange(wordStartForChar(charPosRef.current), textRef.current.length)
   }
 
   function playWord(index) {
@@ -778,7 +833,7 @@ export default function Reader({ lessonId, onBack, onChanged, notify }) {
 
           {mediaError ? <p className="hint error hint-inline">{mediaError}</p> : null}
 
-          <article className={`reader-text scrollable${dragging ? ' dragging' : ''}`}>{tokens.map(renderToken)}</article>
+          <article ref={textScrollRef} className={`reader-text scrollable${dragging ? ' dragging' : ''}`}>{tokens.map(renderToken)}</article>
 
           <div className="legend">
             {STATUSES.map((item) => (
@@ -789,12 +844,6 @@ export default function Reader({ lessonId, onBack, onChanged, notify }) {
             ))}
           </div>
 
-          {mode === 'tts' && !lesson.cues?.length ? (
-            <p className="hint hint-block">
-              Highlighting follows the browser voice. For exact word timing, import this as a YouTube lesson
-              with timed cues.
-            </p>
-          ) : null}
         </div>
 
         {phrase ? (
