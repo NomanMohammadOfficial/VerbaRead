@@ -545,31 +545,196 @@ def practice_grade(word_id: int, body: GradeIn):
 
 @app.get("/api/stats")
 def stats():
-    by_status = {str(i): 0 for i in range(5)}
-    status_counts = store.word_status_counts()
-    for status, count in status_counts.items():
-        by_status[str(status)] = count
-    total = sum(by_status.values())
-    due = store.word_due_total()
-    lessons = store.lesson_total()
-    today = int(time.time())
+    now_ts = int(time.time())
+    today = now_ts - (now_ts % 86400)
+    year_start = today - 364 * 86400
     week_start = today - 6 * 86400
-    review_times = store.review_times_since(week_start)
-    reviews_by_day = []
-    for offset in range(6, -1, -1):
-        start = today - offset * 86400
-        midnight = start - (start % 86400)
-        count = sum(1 for t in review_times if midnight <= t < midnight + 86400)
-        reviews_by_day.append({"day": midnight, "count": count})
-    reviewed_today = reviews_by_day[-1]["count"] if reviews_by_day else 0
+
+    words = store.word_snapshot()
+    lessons = store.lesson_activity()
+    events = store.review_events_since(year_start)
+    reviews_total = store.review_count()
+
+    by_status = {str(i): 0 for i in range(5)}
+    due = 0
+    overdue = 0
+    lapses = 0
+    ease_sum = 0.0
+    ease_n = 0
+    interval_sum = 0.0
+    maturity = {"new": 0, "learning": 0, "young": 0, "mature": 0}
+    added_counts = {}
+    forecast = [0] * 14
+
+    for word in words:
+        status = int(word.get("status") or 0)
+        by_status[str(status)] = by_status.get(str(status), 0) + 1
+        reps = int(word.get("reps") or 0)
+        interval = float(word.get("interval_days") or 0)
+        due_at = word.get("due_at")
+        lapses += int(word.get("lapses") or 0)
+        interval_sum += interval
+        if reps > 0:
+            ease_sum += float(word.get("ease") or 2.5)
+            ease_n += 1
+        if reps == 0:
+            maturity["new"] += 1
+        elif interval < 1:
+            maturity["learning"] += 1
+        elif interval < 21:
+            maturity["young"] += 1
+        else:
+            maturity["mature"] += 1
+        if due_at is None or int(due_at) <= now_ts:
+            due += 1
+        if due_at is not None and int(due_at) < today:
+            overdue += 1
+        if due_at is None or int(due_at) < today + 86400:
+            forecast[0] += 1
+        else:
+            offset = (int(due_at) - today) // 86400
+            if 0 <= offset < 14:
+                forecast[int(offset)] += 1
+        created = word.get("created_at")
+        if created:
+            day = int(created) - (int(created) % 86400)
+            if day >= year_start:
+                added_counts[day] = added_counts.get(day, 0) + 1
+
+    review_counts = {}
+    grade_counts = {str(grade): 0 for grade in range(1, 5)}
+    for event in events:
+        ts = int(event.get("reviewed_at") or 0)
+        day = ts - (ts % 86400)
+        if day < year_start:
+            continue
+        bucket = review_counts.get(day)
+        if bucket is None:
+            bucket = {"count": 0, "1": 0, "2": 0, "3": 0, "4": 0}
+            review_counts[day] = bucket
+        bucket["count"] += 1
+        grade = max(1, min(4, int(event.get("grade") or 1)))
+        bucket[str(grade)] += 1
+        grade_counts[str(grade)] += 1
+
+    last_year = sum(bucket["count"] for bucket in review_counts.values())
+    passed = grade_counts["3"] + grade_counts["4"]
+    failed = grade_counts["1"] + grade_counts["2"]
+    retention = round(passed / last_year * 100, 1) if last_year else 0.0
+
+    active_days = set(review_counts)
+    cursor = today if today in active_days else today - 86400
+    current_streak = 0
+    while cursor in active_days:
+        current_streak += 1
+        cursor -= 86400
+
+    longest_streak = 0
+    run = 0
+    previous = None
+    for day in sorted(active_days):
+        if previous is not None and day - previous == 86400:
+            run += 1
+        else:
+            run = 1
+        longest_streak = max(longest_streak, run)
+        previous = day
+
+    activity_reviews = []
+    activity_added = []
+    for offset in range(364, -1, -1):
+        day = today - offset * 86400
+        activity_reviews.append({"day": day, "count": review_counts.get(day, {}).get("count", 0)})
+        activity_added.append({"day": day, "count": added_counts.get(day, 0)})
+
+    recent = []
+    last_7 = 0
+    last_30 = 0
+    for offset in range(29, -1, -1):
+        day = today - offset * 86400
+        bucket = review_counts.get(day, {})
+        count = bucket.get("count", 0)
+        last_30 += count
+        if offset <= 6:
+            last_7 += count
+        recent.append({
+            "day": day,
+            "count": count,
+            "again": bucket.get("1", 0),
+            "hard": bucket.get("2", 0),
+            "good": bucket.get("3", 0),
+            "easy": bucket.get("4", 0),
+        })
+
+    reviews_by_day = [{"day": item["day"], "count": item["count"]} for item in recent[-7:]]
+
+    opened_week = sum(1 for lesson in lessons if int(lesson.get("last_opened_at") or 0) >= week_start)
+    created_week = sum(1 for lesson in lessons if int(lesson.get("created_at") or 0) >= week_start)
+    sources = {}
+    for lesson in lessons:
+        source = lesson.get("source_type") or "text"
+        sources[source] = sources.get(source, 0) + 1
+    opened_recent = sorted(
+        [lesson for lesson in lessons if lesson.get("last_opened_at")],
+        key=lambda lesson: int(lesson.get("last_opened_at") or 0),
+        reverse=True,
+    )[:5]
+
     return {
-        "totalWords": total,
+        "generatedAt": now_ts,
+        "totalWords": sum(by_status.values()),
         "byStatus": by_status,
         "due": due,
-        "lessons": lessons,
-        "reviewedToday": reviewed_today,
+        "lessons": len(lessons),
+        "reviewedToday": review_counts.get(today, {}).get("count", 0),
         "reviewsByDay": reviews_by_day,
-        "streakDays": sum(1 for day in reversed(reviews_by_day) if day["count"] > 0),
+        "streakDays": current_streak,
+        "reviews": {
+            "total": reviews_total,
+            "lastYear": last_year,
+            "today": review_counts.get(today, {}).get("count", 0),
+            "yesterday": review_counts.get(today - 86400, {}).get("count", 0),
+            "last7": last_7,
+            "last30": last_30,
+            "passed": passed,
+            "failed": failed,
+            "retention": retention,
+            "grades": grade_counts,
+            "currentStreak": current_streak,
+            "longestStreak": longest_streak,
+            "activeDays": len(active_days),
+            "averagePerActiveDay": round(last_year / len(active_days), 1) if active_days else 0,
+            "recent": recent,
+        },
+        "forecast": [
+            {"day": today + index * 86400, "count": forecast[index]}
+            for index in range(14)
+        ],
+        "overdue": overdue,
+        "maturity": maturity,
+        "ease": {"average": round(ease_sum / ease_n, 2) if ease_n else 0, "reviewed": ease_n},
+        "intervals": {"average": round(interval_sum / len(words), 1) if words else 0},
+        "lapses": lapses,
+        "activity": {"reviews": activity_reviews, "added": activity_added},
+        "added": {
+            "thisWeek": sum(added_counts.get(today - offset * 86400, 0) for offset in range(7)),
+            "last30": sum(added_counts.get(today - offset * 86400, 0) for offset in range(30)),
+        },
+        "reading": {
+            "total": len(lessons),
+            "createdThisWeek": created_week,
+            "openedThisWeek": opened_week,
+            "sources": sources,
+            "recent": [
+                {
+                    "id": lesson.get("id"),
+                    "title": lesson.get("title") or "Untitled",
+                    "source_type": lesson.get("source_type") or "text",
+                    "last_opened_at": int(lesson.get("last_opened_at") or 0),
+                }
+                for lesson in opened_recent
+            ],
+        },
     }
 
 

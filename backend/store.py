@@ -596,6 +596,42 @@ def review_times_since(ts):
     return [r["reviewed_at"] for r in rows]
 
 
+def review_events_since(ts):
+    if REMOTE:
+        params = _scoped({
+            "select": "reviewed_at,grade",
+            "reviewed_at": f"gte.{ts}",
+            "order": "reviewed_at.asc",
+            "limit": "200000",
+        })
+        return _fetch("reviews", params)
+    return db.rows(
+        "SELECT reviewed_at, grade FROM reviews WHERE user_id = ? AND reviewed_at >= ? ORDER BY reviewed_at ASC",
+        (_uid(), ts),
+    )
+
+
+def review_count():
+    if REMOTE:
+        return _count("reviews", _scoped())
+    return db.row("SELECT COUNT(*) AS c FROM reviews WHERE user_id = ?", (_uid(),))["c"]
+
+
+def word_snapshot():
+    cols = "status,ease,interval_days,reps,lapses,due_at,created_at,last_reviewed_at"
+    if REMOTE:
+        return _fetch("words", _scoped({"select": cols, "limit": "100000"}))
+    return db.rows(f"SELECT {cols} FROM words WHERE user_id = ?", (_uid(),))
+
+
+def lesson_activity():
+    cols = "id,title,source_type,created_at,last_opened_at"
+    if REMOTE:
+        params = _scoped({"select": cols, "order": "created_at.asc", "limit": "100000"})
+        return _fetch("lessons", params)
+    return db.rows(f"SELECT {cols} FROM lessons WHERE user_id = ? ORDER BY created_at ASC", (_uid(),))
+
+
 def translation_get(text, target_lang):
     if REMOTE:
         params = _scoped({"select": "result", "source": f"eq.{text}", "target_lang": f"eq.{target_lang}"})
