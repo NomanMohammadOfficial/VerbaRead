@@ -7,6 +7,7 @@ import Reader from './pages/Reader.jsx'
 import Vocabulary from './pages/Vocabulary.jsx'
 import Practice from './pages/Practice.jsx'
 import Stats from './pages/Stats.jsx'
+import SharedFolder from './pages/SharedFolder.jsx'
 
 const ICONS = {
   library: [
@@ -59,6 +60,10 @@ function getRouteFromLocation() {
     if (matchHash) {
       return { page: 'reader', lessonId: parseInt(matchHash[1], 10) }
     }
+    const matchShareHash = hash.match(/^#\/?s\/([A-Za-z0-9_-]+)$/)
+    if (matchShareHash) {
+      return { page: 'share', lessonId: null, shareToken: matchShareHash[1] }
+    }
     const cleanHash = hash.replace(/^#\/?/, '')
     if (['words', 'practice', 'stats', 'library'].includes(cleanHash)) {
       return { page: cleanHash, lessonId: null }
@@ -75,6 +80,10 @@ function getRouteFromLocation() {
   const matchReader = path.match(/^\/(?:reader|lesson)\/(\d+)$/)
   if (matchReader) {
     return { page: 'reader', lessonId: parseInt(matchReader[1], 10) }
+  }
+  const matchShare = path.match(/^\/s\/([A-Za-z0-9_-]+)$/)
+  if (matchShare) {
+    return { page: 'share', lessonId: null, shareToken: matchShare[1] }
   }
   if (path === '/words') return { page: 'words', lessonId: null }
   if (path === '/practice') return { page: 'practice', lessonId: null }
@@ -108,6 +117,7 @@ function AppShell() {
   const initialRoute = getRouteFromLocation()
   const [page, setPage] = useState(initialRoute.page)
   const [lessonId, setLessonId] = useState(initialRoute.lessonId)
+  const [shareToken, setShareToken] = useState(initialRoute.shareToken || null)
   const [stats, setStats] = useState(null)
   const [toast, setToast] = useState(null)
   const [navOpen, setNavOpen] = useState(() => {
@@ -132,6 +142,7 @@ function AppShell() {
       const route = getRouteFromLocation()
       setPage(route.page)
       setLessonId(route.lessonId)
+      setShareToken(route.shareToken || null)
     }
     window.addEventListener('popstate', onPopState)
     return () => window.removeEventListener('popstate', onPopState)
@@ -163,6 +174,7 @@ function AppShell() {
   function go(next) {
     setPage(next)
     setLessonId(null)
+    setShareToken(null)
     updateBrowserUrl(next)
   }
 
@@ -179,6 +191,10 @@ function AppShell() {
 
   const activePage = page === 'reader' && !lessonId ? 'library' : page
   const due = stats?.due || 0
+
+  if (page === 'share' && shareToken) {
+    return <SharedFolder token={shareToken} />
+  }
 
   if (loading) {
     return (

@@ -1,6 +1,7 @@
 import json
 import os
 import time
+from functools import partial
 from typing import Literal
 from urllib.parse import quote
 
@@ -31,14 +32,22 @@ app = FastAPI(title="RU Reader", version="1.0.0")
 PUBLIC_PATHS = {"/api/health", "/api/tts"}
 
 
+def is_public_request(path, method):
+    if path in PUBLIC_PATHS or method == "OPTIONS":
+        return True
+    parts = [segment for segment in path.split("/") if segment]
+    return (
+        method == "GET"
+        and len(parts) == 3
+        and parts[0] == "api"
+        and parts[1] == "share"
+    )
+
+
 @app.middleware("http")
 async def auth_middleware(request: Request, call_next):
     path = request.url.path
-    if (
-        not path.startswith("/api/")
-        or path in PUBLIC_PATHS
-        or request.method == "OPTIONS"
-    ):
+    if not path.startswith("/api/") or is_public_request(path, request.method):
         return await call_next(request)
 
     if not auth.ENABLED:
@@ -123,6 +132,17 @@ class WordPatch(BaseModel):
     translation: str | None = None
     grammar: str | None = None
     status: int | None = None
+
+
+class BulkWordItem(BaseModel):
+    word: str
+    translation: str | None = None
+    grammar: str | None = None
+
+
+class BulkWordsIn(BaseModel):
+    words: list[BulkWordItem]
+    folder_id: str | None = None
 
 
 class GradeIn(BaseModel):
@@ -336,6 +356,100 @@ def assign_lesson_folder(lesson_id: int, body: FolderAssign):
     return {"ok": True, "folder_id": body.folder_id}
 
 
+@app.get("/api/word-folders")
+def list_word_folders():
+    folders = store.word_folder_list()
+    shares = store.word_folder_share_map()
+    for folder in folders:
+        token = shares.get(folder["id"])
+        if token:
+            folder["share_token"] = token
+    return folders
+
+
+@app.post("/api/word-folders", status_code=201)
+def create_word_folder(body: FolderIn):
+    name = (body.name or "").strip()
+    if not name:
+        raise HTTPException(status_code=422, detail="Folder name is empty")
+    color = max(0, min(5, int(body.color or 0)))
+    return store.word_folder_create(name, color)
+
+
+@app.patch("/api/word-folders/{folder_id}")
+def update_word_folder(folder_id: str, body: FolderPatch):
+    folder = store.word_folder_get(folder_id)
+    if not folder:
+        raise HTTPException(status_code=404, detail="Folder not found")
+    fields = {}
+    if body.name is not None:
+        name = body.name.strip()
+        if not name:
+            raise HTTPException(status_code=422, detail="Folder name is empty")
+        fields["name"] = name
+    if body.color is not None:
+        fields["color"] = max(0, min(5, int(body.color)))
+    updated = store.word_folder_update(folder_id, **fields)
+    return updated or folder
+
+
+@app.delete("/api/word-folders/{folder_id}")
+def delete_word_folder(folder_id: str):
+    if not store.word_folder_get(folder_id):
+        raise HTTPException(status_code=404, detail="Folder not found")
+    store.word_folder_delete(folder_id)
+    return {"ok": True}
+
+
+@app.get("/api/word-folders/{folder_id}/share")
+def get_word_folder_share(folder_id: str):
+    if not store.word_folder_get(folder_id):
+        raise HTTPException(status_code=404, detail="Folder not found")
+    return store.word_folder_share_info(folder_id)
+
+
+@app.post("/api/word-folders/{folder_id}/share", status_code=201)
+def create_word_folder_share(folder_id: str):
+    if not store.word_folder_get(folder_id):
+        raise HTTPException(status_code=404, detail="Folder not found")
+    share = store.word_folder_share_create(folder_id)
+    if not share:
+        raise HTTPException(status_code=404, detail="Folder not found")
+    return share
+
+
+@app.delete("/api/word-folders/{folder_id}/share")
+def delete_word_folder_share(folder_id: str):
+    if not store.word_folder_get(folder_id):
+        raise HTTPException(status_code=404, detail="Folder not found")
+    store.word_folder_share_revoke(folder_id)
+    return {"ok": True}
+
+
+@app.get("/api/share/{token}")
+def shared_word_folder(token: str):
+    data = store.shared_word_folder(token)
+    if not data:
+        raise HTTPException(status_code=404, detail="This shared folder is no longer available")
+    return data
+
+
+@app.post("/api/share/{token}/import", status_code=201)
+def import_shared_word_folder(token: str):
+    result = store.import_shared_word_folder(token)
+    if not result:
+        raise HTTPException(status_code=404, detail="This shared folder is no longer available")
+    return result
+
+
+@app.patch("/api/words/{word_id}/folder")
+def assign_word_folder(word_id: int, body: FolderAssign):
+    if not store.word_by_id(word_id):
+        raise HTTPException(status_code=404, detail="Word not found")
+    store.word_folder_assign(word_id, body.folder_id)
+    return {"ok": True, "folder_id": body.folder_id}
+
+
 @app.get("/api/lessons/{lesson_id}/reader")
 def reader(lesson_id: int):
     lesson = lesson_or_404(lesson_id)
@@ -464,6 +578,66 @@ def list_words(
         word["due_label"] = srs.label(word["interval_days"]) if word.get("due_at") else "new"
         word["context_count"] = counts.get(word["id"], 0)
     return words
+
+
+@app.post("/api/words/bulk", status_code=201)
+def bulk_add_words(body: BulkWordsIn):
+    entries = body.words or []
+    if not entries:
+        raise HTTPException(status_code=422, detail="No words to add")
+    if len(entries) > 500:
+        raise HTTPException(status_code=422, detail="Add at most 500 words at a time")
+
+    created = 0
+    updated = 0
+    skipped = 0
+    seen = set()
+    results = []
+
+    for item in entries:
+        surface = (item.word or "").strip()
+        if not surface:
+            skipped += 1
+            continue
+        info = analyze(surface)
+        lemma = (info.get("lemma") or surface).strip()
+        key = lemma.lower()
+        if not lemma or key in seen:
+            skipped += 1
+            continue
+        seen.add(key)
+
+        translation = (item.translation or "").strip() or None
+        grammar = (item.grammar or "").strip() or info.get("grammar") or None
+        word = store.word_by_lemma(lemma)
+
+        if word:
+            patch = {}
+            if translation and not (word.get("translation") or "").strip():
+                patch["translation"] = translation
+            if grammar and not (word.get("grammar") or "").strip():
+                patch["grammar"] = grammar
+            if patch:
+                store.word_update(word["id"], **patch)
+                updated += 1
+            else:
+                skipped += 1
+            word_id = word["id"]
+        else:
+            word = store.word_create(lemma, surface, translation, grammar)
+            word_id = word["id"]
+            created += 1
+
+        if body.folder_id:
+            store.word_folder_assign(word_id, body.folder_id)
+        results.append({"id": word_id, "lemma": lemma, "translation": translation})
+
+    return {
+        "created": created,
+        "updated": updated,
+        "skipped": skipped,
+        "words": results,
+    }
 
 
 @app.get("/api/words/{word_id}")
@@ -741,6 +915,65 @@ def stats():
 @app.get("/api/translate")
 def translate_endpoint(text: str, target: str = "en"):
     return translate(text, target=target)
+
+
+OCR_SPACE_URL = "https://api.ocr.space/parse/image"
+OCR_MAX_BYTES = 5 * 1024 * 1024
+
+
+@app.post("/api/ocr")
+async def ocr_image(request: Request, language: str = "rus"):
+    data = await request.body()
+    if not data:
+        raise HTTPException(status_code=422, detail="Upload an image to scan")
+    if len(data) > OCR_MAX_BYTES:
+        raise HTTPException(status_code=413, detail="Image is too large (max 5 MB)")
+
+    content_type = (request.headers.get("content-type") or "").split(";")[0].strip()
+    if content_type and not content_type.startswith("image/"):
+        raise HTTPException(status_code=415, detail="Only image uploads are supported")
+    filename = request.query_params.get("filename") or "upload.jpg"
+    api_key = (os.getenv("OCR_SPACE_API_KEY") or "helloworld").strip()
+
+    payload = {
+        "apikey": api_key,
+        "language": language or "rus",
+        "isOverlayRequired": "false",
+        "OCREngine": "2",
+        "scale": "true",
+        "detectOrientation": "true",
+    }
+    call = partial(
+        requests.post,
+        OCR_SPACE_URL,
+        files={"file": (filename, data, content_type or "image/jpeg")},
+        data=payload,
+        timeout=60,
+    )
+    try:
+        response = await run_in_threadpool(call)
+    except requests.RequestException as exc:
+        raise HTTPException(status_code=502, detail=f"OCR service unreachable: {exc}")
+
+    try:
+        result = response.json()
+    except ValueError:
+        raise HTTPException(status_code=502, detail="OCR service returned an invalid response")
+
+    errors = result.get("ErrorMessage")
+    if result.get("IsErroredOnProcessing") or errors:
+        if isinstance(errors, list):
+            message = "; ".join(str(item) for item in errors if item)
+        else:
+            message = str(errors or "")
+        raise HTTPException(status_code=502, detail=(message or "OCR failed")[:300])
+
+    parsed = result.get("ParsedResults") or []
+    text = "\n".join((item.get("ParsedText") or "") for item in parsed).strip()
+    if not text:
+        raise HTTPException(status_code=422, detail="No readable text found in that image")
+
+    return {"text": text, "language": payload["language"], "provider": "ocr.space"}
 
 
 @app.get("/api/tts")

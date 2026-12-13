@@ -1,6 +1,7 @@
 import contextvars
 import json
 import os
+import secrets
 import threading
 import time
 import uuid
@@ -276,12 +277,13 @@ def word_create(lemma, surface, translation, grammar):
             "status": 1,
             "due_at": ts,
             "created_at": ts,
+            "updated_at": ts,
         })
         rows = _rest("POST", "words", payload=payload, prefer="return=representation")
         return rows[0] if rows else None
     db.execute(
-        "INSERT INTO words (user_id, lemma, surface, translation, grammar, status, due_at, created_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)",
-        (_uid(), lemma, surface, translation, grammar, ts, ts),
+        "INSERT INTO words (user_id, lemma, surface, translation, grammar, status, due_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)",
+        (_uid(), lemma, surface, translation, grammar, ts, ts, ts),
     )
     return db.row(
         f"SELECT {WORD_COLUMNS} FROM words WHERE user_id = ? AND id = last_insert_rowid()",
@@ -319,6 +321,7 @@ def word_delete(word_id):
         _rest("DELETE", "words", params)
     else:
         db.execute("DELETE FROM words WHERE user_id = ? AND id = ?", (_uid(), word_id))
+    word_folder_detach(word_id)
 
 
 def word_query(status=None, q=None, due=None, limit=100):
@@ -684,64 +687,116 @@ def dictionary_put(lemma, payload):
 
 
 FOLDER_SOURCE = "vr:folders"
+WORD_FOLDER_SOURCE = "vr:wordfolders"
 
 
-def _folder_from_row(row):
+def _folder_from_row(row, ids_key="lesson_ids"):
     try:
         data = json.loads(row.get("result") or "{}")
     except (TypeError, ValueError):
         data = {}
-    lesson_ids = []
-    for value in data.get("lesson_ids") or []:
+    items = []
+    for value in data.get(ids_key) or []:
         try:
-            lesson_ids.append(int(value))
+            items.append(int(value))
         except (TypeError, ValueError):
             continue
     return {
         "id": str(row.get("target_lang") or ""),
         "name": data.get("name") or "",
         "color": int(data.get("color") or 0),
-        "lesson_ids": lesson_ids,
+        ids_key: items,
         "created_at": int(row.get("created_at") or 0),
     }
 
 
-def folder_list():
+def _folder_list(source, ids_key):
     if REMOTE:
         rows = _fetch("translations", _scoped({
             "select": "target_lang,result,created_at",
-            "source": f"eq.{FOLDER_SOURCE}",
+            "source": f"eq.{source}",
             "order": "created_at.asc",
         }))
     else:
         rows = db.rows(
             "SELECT target_lang, result, created_at FROM translations WHERE user_id = ? AND source = ? ORDER BY created_at ASC",
-            (_uid(), FOLDER_SOURCE),
+            (_uid(), source),
         )
-    return [_folder_from_row(row) for row in rows]
+    return [_folder_from_row(row, ids_key) for row in rows]
 
 
-def folder_get(folder_id):
+def _folder_get(source, folder_id, ids_key):
     target = str(folder_id)
-    for folder in folder_list():
+    for folder in _folder_list(source, ids_key):
         if folder["id"] == target:
             return folder
     return None
 
 
-def _folder_write(folder):
+def _folder_list_for(user_id, source, ids_key):
+    if REMOTE:
+        rows = _fetch("translations", {
+            "select": "target_lang,result,created_at",
+            "user_id": f"eq.{user_id}",
+            "source": f"eq.{source}",
+            "order": "created_at.asc",
+        })
+    else:
+        rows = db.rows(
+            "SELECT target_lang, result, created_at FROM translations WHERE user_id = ? AND source = ? ORDER BY created_at ASC",
+            (user_id, source),
+        )
+    return [_folder_from_row(row, ids_key) for row in rows]
+
+
+def _folder_get_for(user_id, source, folder_id, ids_key):
+    target = str(folder_id)
+    for folder in _folder_list_for(user_id, source, ids_key):
+        if folder["id"] == target:
+            return folder
+    return None
+
+
+def _words_for_owner(user_id, word_ids):
+    ids = []
+    for value in word_ids or []:
+        try:
+            item = int(value)
+        except (TypeError, ValueError):
+            continue
+        if item not in ids:
+            ids.append(item)
+    if not ids:
+        return []
+    if REMOTE:
+        rows = _fetch("words", {
+            "select": "id,lemma,surface,translation,grammar",
+            "user_id": f"eq.{user_id}",
+            "id": f"in.({','.join(str(i) for i in ids)})",
+        })
+    else:
+        marks = ",".join("?" for _ in ids)
+        rows = db.rows(
+            f"SELECT id, lemma, surface, translation, grammar FROM words WHERE user_id = ? AND id IN ({marks})",
+            (user_id, *ids),
+        )
+    by_id = {row["id"]: row for row in rows}
+    return [by_id[i] for i in ids if i in by_id]
+
+
+def _folder_write(source, folder, ids_key):
     result = json.dumps(
         {
             "name": folder.get("name") or "",
             "color": int(folder.get("color") or 0),
-            "lesson_ids": [int(i) for i in folder.get("lesson_ids") or []],
+            ids_key: [int(i) for i in folder.get(ids_key) or []],
         },
         ensure_ascii=False,
     )
     created = int(folder.get("created_at") or now())
     if REMOTE:
         payload = _payload({
-            "source": FOLDER_SOURCE,
+            "source": source,
             "target_lang": folder["id"],
             "result": result,
             "created_at": created,
@@ -755,66 +810,386 @@ def _folder_write(folder):
     else:
         db.execute(
             "INSERT OR REPLACE INTO translations (user_id, source, target_lang, result, created_at) VALUES (?, ?, ?, ?, ?)",
-            (_uid(), FOLDER_SOURCE, folder["id"], result, created),
+            (_uid(), source, folder["id"], result, created),
         )
 
 
-def folder_create(name, color=0):
+def _folder_create(source, ids_key, name, color=0):
     folder = {
         "id": uuid.uuid4().hex,
         "name": name,
         "color": int(color or 0),
-        "lesson_ids": [],
+        ids_key: [],
         "created_at": now(),
     }
-    _folder_write(folder)
+    _folder_write(source, folder, ids_key)
     return folder
 
 
-def folder_update(folder_id, name=None, color=None):
-    folder = folder_get(folder_id)
+def _folder_update(source, ids_key, folder_id, name=None, color=None):
+    folder = _folder_get(source, folder_id, ids_key)
     if not folder:
         return None
     if name is not None:
         folder["name"] = name
     if color is not None:
         folder["color"] = int(color)
-    _folder_write(folder)
+    _folder_write(source, folder, ids_key)
     return folder
 
 
-def folder_delete(folder_id):
+def _folder_delete(source, folder_id):
     if REMOTE:
-        params = _scoped({"source": f"eq.{FOLDER_SOURCE}", "target_lang": f"eq.{folder_id}"})
+        params = _scoped({"source": f"eq.{source}", "target_lang": f"eq.{folder_id}"})
         _rest("DELETE", "translations", params)
     else:
         db.execute(
             "DELETE FROM translations WHERE user_id = ? AND source = ? AND target_lang = ?",
-            (_uid(), FOLDER_SOURCE, folder_id),
+            (_uid(), source, folder_id),
         )
 
 
-def folder_assign(lesson_id, folder_id):
-    lesson_id = int(lesson_id)
+def _folder_assign(source, ids_key, item_id, folder_id):
+    item_id = int(item_id)
     target = str(folder_id) if folder_id else None
-    for folder in folder_list():
-        has = lesson_id in folder["lesson_ids"]
+    for folder in _folder_list(source, ids_key):
+        has = item_id in folder[ids_key]
         if folder["id"] == target:
             if not has:
-                folder["lesson_ids"].append(lesson_id)
-                _folder_write(folder)
+                folder[ids_key].append(item_id)
+                _folder_write(source, folder, ids_key)
         elif has:
-            folder["lesson_ids"] = [i for i in folder["lesson_ids"] if i != lesson_id]
-            _folder_write(folder)
-    return folder_get(target) if target else None
+            folder[ids_key] = [i for i in folder[ids_key] if i != item_id]
+            _folder_write(source, folder, ids_key)
+    return _folder_get(source, target, ids_key) if target else None
+
+
+def _folder_detach(source, ids_key, item_id):
+    item_id = int(item_id)
+    for folder in _folder_list(source, ids_key):
+        if item_id in folder[ids_key]:
+            folder[ids_key] = [i for i in folder[ids_key] if i != item_id]
+            _folder_write(source, folder, ids_key)
+
+
+def folder_list():
+    return _folder_list(FOLDER_SOURCE, "lesson_ids")
+
+
+def folder_get(folder_id):
+    return _folder_get(FOLDER_SOURCE, folder_id, "lesson_ids")
+
+
+def folder_create(name, color=0):
+    return _folder_create(FOLDER_SOURCE, "lesson_ids", name, color)
+
+
+def folder_update(folder_id, name=None, color=None):
+    return _folder_update(FOLDER_SOURCE, "lesson_ids", folder_id, name, color)
+
+
+def folder_delete(folder_id):
+    _folder_delete(FOLDER_SOURCE, folder_id)
+
+
+def folder_assign(lesson_id, folder_id):
+    return _folder_assign(FOLDER_SOURCE, "lesson_ids", lesson_id, folder_id)
 
 
 def folder_detach(lesson_id):
-    lesson_id = int(lesson_id)
-    for folder in folder_list():
-        if lesson_id in folder["lesson_ids"]:
-            folder["lesson_ids"] = [i for i in folder["lesson_ids"] if i != lesson_id]
-            _folder_write(folder)
+    _folder_detach(FOLDER_SOURCE, "lesson_ids", lesson_id)
+
+
+def word_folder_list():
+    return _folder_list(WORD_FOLDER_SOURCE, "word_ids")
+
+
+def word_folder_get(folder_id):
+    return _folder_get(WORD_FOLDER_SOURCE, folder_id, "word_ids")
+
+
+def word_folder_create(name, color=0):
+    return _folder_create(WORD_FOLDER_SOURCE, "word_ids", name, color)
+
+
+def word_folder_update(folder_id, name=None, color=None):
+    return _folder_update(WORD_FOLDER_SOURCE, "word_ids", folder_id, name, color)
+
+
+def word_folder_delete(folder_id):
+    word_folder_share_revoke(folder_id)
+    _folder_delete(WORD_FOLDER_SOURCE, folder_id)
+
+
+def word_folder_assign(word_id, folder_id):
+    return _folder_assign(WORD_FOLDER_SOURCE, "word_ids", word_id, folder_id)
+
+
+def _folder_assign_many(source, ids_key, item_ids, folder_id):
+    items = []
+    for value in item_ids or []:
+        try:
+            item = int(value)
+        except (TypeError, ValueError):
+            continue
+        if item not in items:
+            items.append(item)
+    if not items:
+        return
+    target = str(folder_id) if folder_id else None
+    for folder in _folder_list(source, ids_key):
+        current = list(folder[ids_key])
+        updated = [i for i in current if i not in items]
+        if folder["id"] == target:
+            for item in items:
+                if item not in updated:
+                    updated.append(item)
+        if updated != current:
+            folder[ids_key] = updated
+            _folder_write(source, folder, ids_key)
+
+
+def word_folder_assign_many(word_ids, folder_id):
+    _folder_assign_many(WORD_FOLDER_SOURCE, "word_ids", word_ids, folder_id)
+    return word_folder_get(folder_id) if folder_id else None
+
+
+def word_folder_detach(word_id):
+    _folder_detach(WORD_FOLDER_SOURCE, "word_ids", word_id)
+
+
+SHARE_SOURCE = "vr:wfshare"
+
+
+def _share_from_row(row):
+    try:
+        data = json.loads(row.get("result") or "{}")
+    except (TypeError, ValueError):
+        data = {}
+    return {
+        "token": str(row.get("target_lang") or ""),
+        "folder_id": str(data.get("folder_id") or ""),
+        "created_at": int(row.get("created_at") or 0),
+    }
+
+
+def _share_rows():
+    if REMOTE:
+        rows = _fetch("translations", _scoped({
+            "select": "target_lang,result,created_at",
+            "source": f"eq.{SHARE_SOURCE}",
+            "order": "created_at.asc",
+        }))
+    else:
+        rows = db.rows(
+            "SELECT target_lang, result, created_at FROM translations WHERE user_id = ? AND source = ? ORDER BY created_at ASC",
+            (_uid(), SHARE_SOURCE),
+        )
+    return [_share_from_row(row) for row in rows if row.get("target_lang")]
+
+
+def word_folder_share_map():
+    return {
+        share["folder_id"]: share["token"]
+        for share in _share_rows()
+        if share["folder_id"]
+    }
+
+
+def word_folder_share_info(folder_id):
+    target = str(folder_id)
+    for share in _share_rows():
+        if share["folder_id"] == target:
+            return {"shared": True, "token": share["token"]}
+    return {"shared": False, "token": None}
+
+
+def _share_lookup(token):
+    token = (token or "").strip()
+    if not token:
+        return None
+    if REMOTE:
+        rows = _fetch("translations", {
+            "select": "user_id,target_lang,result,created_at",
+            "source": f"eq.{SHARE_SOURCE}",
+            "target_lang": f"eq.{token}",
+            "limit": "1",
+        })
+    else:
+        rows = db.rows(
+            "SELECT user_id, target_lang, result, created_at FROM translations WHERE source = ? AND target_lang = ? LIMIT 1",
+            (SHARE_SOURCE, token),
+        )
+    if not rows:
+        return None
+    share = _share_from_row(rows[0])
+    share["owner_id"] = str(rows[0].get("user_id") or "")
+    return share
+
+
+def word_folder_share_create(folder_id):
+    folder = word_folder_get(folder_id)
+    if not folder:
+        return None
+    existing = word_folder_share_info(folder_id)
+    if existing["shared"]:
+        return existing
+    token = None
+    for _ in range(4):
+        candidate = secrets.token_urlsafe(18)
+        if not _share_lookup(candidate):
+            token = candidate
+            break
+    if not token:
+        raise StoreError("Could not create a share link. Please try again.")
+    ts = now()
+    result = json.dumps({"folder_id": str(folder_id)}, ensure_ascii=False)
+    if REMOTE:
+        _rest(
+            "POST",
+            "translations",
+            payload=_payload({
+                "source": SHARE_SOURCE,
+                "target_lang": token,
+                "result": result,
+                "created_at": ts,
+            }),
+            prefer="resolution=merge-duplicates,return=minimal",
+        )
+    else:
+        db.execute(
+            "INSERT OR REPLACE INTO translations (user_id, source, target_lang, result, created_at) VALUES (?, ?, ?, ?, ?)",
+            (_uid(), SHARE_SOURCE, token, result, ts),
+        )
+    return {"shared": True, "token": token}
+
+
+def word_folder_share_revoke(folder_id):
+    target = str(folder_id)
+    removed = 0
+    for share in _share_rows():
+        if share["folder_id"] != target:
+            continue
+        if REMOTE:
+            _rest("DELETE", "translations", _scoped({
+                "source": f"eq.{SHARE_SOURCE}",
+                "target_lang": f"eq.{share['token']}",
+            }))
+        else:
+            db.execute(
+                "DELETE FROM translations WHERE user_id = ? AND source = ? AND target_lang = ?",
+                (_uid(), SHARE_SOURCE, share["token"]),
+            )
+        removed += 1
+    return removed
+
+
+def shared_word_folder(token):
+    share = _share_lookup(token)
+    if not share or not share["folder_id"] or not share["owner_id"]:
+        return None
+    folder = _folder_get_for(
+        share["owner_id"], WORD_FOLDER_SOURCE, share["folder_id"], "word_ids"
+    )
+    if not folder:
+        return None
+    words = _words_for_owner(share["owner_id"], folder["word_ids"])
+    return {
+        "name": folder["name"],
+        "color": folder["color"],
+        "created_at": folder["created_at"],
+        "count": len(words),
+        "words": [
+            {
+                "lemma": word.get("lemma") or "",
+                "surface": word.get("surface") or "",
+                "translation": word.get("translation") or "",
+                "grammar": word.get("grammar") or "",
+            }
+            for word in words
+            if word.get("lemma")
+        ],
+    }
+
+
+def import_shared_word_folder(token):
+    share = _share_lookup(token)
+    shared = shared_word_folder(token)
+    if not share or not shared:
+        return None
+    if share["owner_id"] == _uid():
+        existing = _folder_get_for(
+            share["owner_id"], WORD_FOLDER_SOURCE, share["folder_id"], "word_ids"
+        )
+        return {
+            "folder": existing or {
+                "id": share["folder_id"],
+                "name": shared["name"],
+                "color": shared.get("color") or 0,
+                "word_ids": [],
+                "created_at": shared.get("created_at") or now(),
+            },
+            "created": 0,
+            "updated": 0,
+            "skipped": 0,
+            "total": shared["count"],
+            "already_owned": True,
+        }
+    folder = word_folder_create(shared["name"], shared.get("color") or 0)
+    filed = set()
+    for existing_folder in _folder_list(WORD_FOLDER_SOURCE, "word_ids"):
+        filed.update(existing_folder["word_ids"])
+    created = 0
+    updated = 0
+    skipped = 0
+    kept = 0
+    word_ids = []
+    for item in shared["words"]:
+        lemma = (item.get("lemma") or "").strip()
+        if not lemma:
+            skipped += 1
+            continue
+        existing = word_by_lemma(lemma)
+        if existing:
+            patch = {}
+            if item.get("translation") and not (existing.get("translation") or "").strip():
+                patch["translation"] = item["translation"]
+            if item.get("grammar") and not (existing.get("grammar") or "").strip():
+                patch["grammar"] = item["grammar"]
+            if patch:
+                word_update(existing["id"], **patch)
+                updated += 1
+            else:
+                skipped += 1
+            if existing["id"] in filed:
+                kept += 1
+            else:
+                word_ids.append(existing["id"])
+        else:
+            word = word_create(
+                lemma,
+                item.get("surface") or lemma,
+                item.get("translation") or None,
+                item.get("grammar") or None,
+            )
+            if word:
+                word_ids.append(word["id"])
+                created += 1
+            else:
+                skipped += 1
+    if word_ids:
+        word_folder_assign_many(word_ids, folder["id"])
+    else:
+        word_folder_delete(folder["id"])
+        folder = None
+    return {
+        "folder": folder,
+        "created": created,
+        "updated": updated,
+        "skipped": skipped,
+        "kept": kept,
+        "total": len(word_ids),
+    }
 
 
 def ensure_seeded():

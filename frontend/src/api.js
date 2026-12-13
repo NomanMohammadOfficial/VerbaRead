@@ -10,13 +10,7 @@ function authHeaders() {
   return accessToken ? { Authorization: `Bearer ${accessToken}` } : {}
 }
 
-async function request(path, options = {}) {
-  const init = { ...options, headers: { ...authHeaders(), ...(options.headers || {}) } }
-  if (init.body !== undefined && typeof init.body !== 'string') {
-    init.body = JSON.stringify(init.body)
-    init.headers = { 'Content-Type': 'application/json', ...init.headers }
-  }
-  const response = await fetch(`${BASE}${path}`, init)
+async function parseResponse(response) {
   if (response.status === 401 && typeof window !== 'undefined') {
     window.dispatchEvent(new Event('auth:unauthorized'))
   }
@@ -37,6 +31,20 @@ async function request(path, options = {}) {
   }
   if (response.status === 204) return null
   return response.json()
+}
+
+async function request(path, options = {}) {
+  const init = { ...options, headers: { ...authHeaders(), ...(options.headers || {}) } }
+  if (
+    init.body !== undefined &&
+    typeof init.body !== 'string' &&
+    !(typeof FormData !== 'undefined' && init.body instanceof FormData) &&
+    !(typeof Blob !== 'undefined' && init.body instanceof Blob)
+  ) {
+    init.body = JSON.stringify(init.body)
+    init.headers = { 'Content-Type': 'application/json', ...init.headers }
+  }
+  return parseResponse(await fetch(`${BASE}${path}`, init))
 }
 
 function query(params) {
@@ -71,6 +79,25 @@ export const api = {
   getWord: (id) => request(`/words/${id}`),
   patchWord: (id, body) => request(`/words/${id}`, { method: 'PATCH', body }),
   deleteWord: (id) => request(`/words/${id}`, { method: 'DELETE' }),
+  bulkAddWords: (body) => request('/words/bulk', { method: 'POST', body }),
+  wordFolders: () => request('/word-folders'),
+  createWordFolder: (body) => request('/word-folders', { method: 'POST', body }),
+  patchWordFolder: (id, body) => request(`/word-folders/${id}`, { method: 'PATCH', body }),
+  deleteWordFolder: (id) => request(`/word-folders/${id}`, { method: 'DELETE' }),
+  wordFolderShare: (id) => request(`/word-folders/${id}/share`),
+  shareWordFolder: (id) => request(`/word-folders/${id}/share`, { method: 'POST' }),
+  unshareWordFolder: (id) => request(`/word-folders/${id}/share`, { method: 'DELETE' }),
+  sharedFolder: (token) => request(`/share/${encodeURIComponent(token)}`),
+  importSharedFolder: (token) =>
+    request(`/share/${encodeURIComponent(token)}/import`, { method: 'POST' }),
+  assignWordFolder: (id, folderId) =>
+    request(`/words/${id}/folder`, { method: 'PATCH', body: { folder_id: folderId } }),
+  ocr: (file, language = 'rus') =>
+    request(`/ocr${query({ language, filename: file.name })}`, {
+      method: 'POST',
+      headers: { 'Content-Type': file.type || 'application/octet-stream' },
+      body: file,
+    }),
   practiceDue: (limit = 20) => request(`/practice/due${query({ limit })}`),
   grade: (id, grade) => request(`/practice/${id}`, { method: 'POST', body: { grade } }),
   stats: () => request('/stats'),

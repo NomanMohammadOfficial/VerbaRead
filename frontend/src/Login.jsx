@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { useAuth } from './auth.jsx'
 
-export default function Login() {
+export default function Login({ onBack = null, subtitle = null }) {
   const { signIn, signUp } = useAuth()
   const [mode, setMode] = useState('signin')
   const [email, setEmail] = useState('')
@@ -35,6 +35,11 @@ export default function Login() {
   return (
     <div className="login-page">
       <div className="card login-card">
+        {onBack ? (
+          <button type="button" className="btn ghost small login-back" onClick={onBack}>
+            ← Back to shared list
+          </button>
+        ) : null}
         <div className="login-brand">
           <span className="brand-mark">РУ</span>
           <span>
@@ -45,9 +50,10 @@ export default function Login() {
         <div>
           <h1 className="page-title">{mode === 'signin' ? 'Welcome back' : 'Create an account'}</h1>
           <p className="page-sub">
-            {mode === 'signin'
-              ? 'Sign in to keep your lessons, words and reviews in sync.'
-              : 'Your lessons and vocabulary stay private to your account.'}
+            {subtitle ||
+              (mode === 'signin'
+                ? 'Sign in to keep your lessons, words and reviews in sync.'
+                : 'Your lessons and vocabulary stay private to your account.')}
           </p>
         </div>
         <form className="login-form" onSubmit={submit}>
