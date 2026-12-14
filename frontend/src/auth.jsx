@@ -9,6 +9,26 @@ export const AUTH_ENABLED = Boolean(URL && KEY)
 const STORAGE_KEY = 'verbaread.auth'
 const REFRESH_MARGIN = 60 * 1000
 
+function consumeAuthHash() {
+  if (typeof window === 'undefined' || !window.location.hash) return null
+  const params = new URLSearchParams(window.location.hash.replace(/^#/, ''))
+  if (!params.has('access_token') && !params.has('error')) return null
+  const accessToken = params.get('access_token')
+  const expires = Number(params.get('expires_in'))
+  window.history.replaceState(
+    window.history.state,
+    '',
+    window.location.pathname + window.location.search,
+  )
+  if (!accessToken) return null
+  return {
+    access_token: accessToken,
+    refresh_token: params.get('refresh_token') || null,
+    expires_at: Date.now() + (Number.isFinite(expires) && expires > 0 ? expires : 3600) * 1000,
+    user: { id: null, email: null },
+  }
+}
+
 function loadSession() {
   if (typeof localStorage === 'undefined') return null
   try {
@@ -68,8 +88,19 @@ async function call(path, body, token) {
   return data
 }
 
-const BOOT = AUTH_ENABLED ? loadSession() : null
+async function fetchUser(token) {
+  const response = await fetch(`${URL}/auth/v1/user`, {
+    headers: { apikey: KEY, Authorization: `Bearer ${token}` },
+  })
+  if (!response.ok) return null
+  const data = await response.json()
+  return { id: data?.id ?? null, email: data?.email ?? null }
+}
+
+const HASH_SESSION = AUTH_ENABLED ? consumeAuthHash() : null
+const BOOT = HASH_SESSION || (AUTH_ENABLED ? loadSession() : null)
 if (BOOT?.access_token) setAccessToken(BOOT.access_token)
+if (HASH_SESSION) persist(HASH_SESSION)
 
 const AuthContext = createContext(null)
 
@@ -120,7 +151,12 @@ export function AuthProvider({ children }) {
     let cancelled = false
     async function boot() {
       const current = sessionRef.current
-      if (current && current.expires_at - REFRESH_MARGIN < Date.now()) {
+      if (current && !current.user?.email && current.access_token) {
+        const user = await fetchUser(current.access_token)
+        if (user && !cancelled) apply({ ...sessionRef.current, user })
+      }
+      const latest = sessionRef.current
+      if (latest && latest.expires_at - REFRESH_MARGIN < Date.now()) {
         await refresh()
       }
       if (!cancelled) setLoading(false)
@@ -129,7 +165,7 @@ export function AuthProvider({ children }) {
     return () => {
       cancelled = true
     }
-  }, [refresh])
+  }, [apply, refresh])
 
   useEffect(() => {
     function onUnauthorized() {
@@ -162,7 +198,9 @@ export function AuthProvider({ children }) {
   )
 
   const signUp = useCallback(async (email, password) => {
-    const data = await call('/auth/v1/signup', { email, password })
+    const origin = typeof window !== 'undefined' ? window.location.origin : ''
+    const suffix = origin ? `?redirect_to=${encodeURIComponent(origin)}` : ''
+    const data = await call(`/auth/v1/signup${suffix}`, { email, password })
     const next = normalize(data)
     if (next) {
       apply(next)
