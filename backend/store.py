@@ -1004,6 +1004,7 @@ def _share_from_row(row):
     return {
         "token": str(row.get("target_lang") or ""),
         "folder_id": str(data.get("folder_id") or ""),
+        "shared_by": str(data.get("shared_by") or ""),
         "created_at": int(row.get("created_at") or 0),
     }
 
@@ -1062,7 +1063,7 @@ def _share_lookup(token):
     return share
 
 
-def word_folder_share_create(folder_id):
+def word_folder_share_create(folder_id, shared_by=None):
     folder = word_folder_get(folder_id)
     if not folder:
         return None
@@ -1078,7 +1079,11 @@ def word_folder_share_create(folder_id):
     if not token:
         raise StoreError("Could not create a share link. Please try again.")
     ts = now()
-    result = json.dumps({"folder_id": str(folder_id)}, ensure_ascii=False)
+    shared_by = (shared_by or "").strip()[:60]
+    result = json.dumps(
+        {"folder_id": str(folder_id), **({"shared_by": shared_by} if shared_by else {})},
+        ensure_ascii=False,
+    )
     if REMOTE:
         _rest(
             "POST",
@@ -1133,6 +1138,7 @@ def shared_word_folder(token):
         "name": folder["name"],
         "color": folder["color"],
         "created_at": folder["created_at"],
+        "shared_by": share.get("shared_by") or "",
         "count": len(words),
         "words": [
             {

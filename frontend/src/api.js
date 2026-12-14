@@ -83,9 +83,10 @@ export const api = {
   wordFolders: () => request('/word-folders'),
   createWordFolder: (body) => request('/word-folders', { method: 'POST', body }),
   patchWordFolder: (id, body) => request(`/word-folders/${id}`, { method: 'PATCH', body }),
-  deleteWordFolder: (id) => request(`/word-folders/${id}`, { method: 'DELETE' }),
+  deleteWordFolder: (id, deleteWords = false) =>
+    request(`/word-folders/${id}${deleteWords ? '?delete_words=true' : ''}`, { method: 'DELETE' }),
   wordFolderShare: (id) => request(`/word-folders/${id}/share`),
-  shareWordFolder: (id) => request(`/word-folders/${id}/share`, { method: 'POST' }),
+  shareWordFolder: (id, body) => request(`/word-folders/${id}/share`, { method: 'POST', body }),
   unshareWordFolder: (id) => request(`/word-folders/${id}/share`, { method: 'DELETE' }),
   sharedFolder: (token) => request(`/share/${encodeURIComponent(token)}`),
   importSharedFolder: (token) =>

@@ -1,6 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../api.js'
+import { useAuth } from '../auth.jsx'
 import { STATUSES, statusMeta } from '../statuses.js'
+
+function displayNameFromSession(session) {
+  const local = (session?.user?.email || '').split('@')[0]
+  return local
+    .replace(/[._-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/\b\w/g, (char) => char.toUpperCase())
+    .slice(0, 40)
+}
 
 const ENTRY_SPLIT = /^(.+?)\s*(?:=|:|\t|;|—|–|\s-\s|\s{2,})\s*(.*)$/
 
@@ -198,6 +209,7 @@ function BulkAddPanel({ folder, notify, onDone, onClose }) {
 }
 
 function ShareDialog({ folder, notify, onClose, onChanged }) {
+  const { session } = useAuth()
   const [share, setShare] = useState(() => ({
     shared: Boolean(folder.share_token),
     token: folder.share_token || null,
@@ -263,7 +275,9 @@ function ShareDialog({ folder, notify, onClose, onChanged }) {
   async function createShare() {
     setBusy(true)
     try {
-      const info = await api.shareWordFolder(folder.id)
+      const info = await api.shareWordFolder(folder.id, {
+        shared_by: displayNameFromSession(session) || null,
+      })
       setShare(info)
       onChanged?.()
       notify?.('Share link ready')
@@ -373,6 +387,8 @@ export default function Vocabulary({ onChanged, notify }) {
   const [creatingFolder, setCreatingFolder] = useState(false)
   const [newFolderName, setNewFolderName] = useState('')
   const [shareFolder, setShareFolder] = useState(null)
+  const [deleteTarget, setDeleteTarget] = useState(null)
+  const [deleting, setDeleting] = useState(false)
   const [menuFor, setMenuFor] = useState(null)
   const [currentFolderId, setCurrentFolderId] = useState(() => {
     try {
@@ -545,20 +561,27 @@ export default function Vocabulary({ onChanged, notify }) {
     }
   }
 
-  async function deleteFolder(folder) {
-    if (!window.confirm(`Delete “${folder.name}”? Words inside are kept.`)) return
+  async function confirmDeleteFolder(deleteWords) {
+    const folder = deleteTarget
+    if (!folder) return
+    setDeleting(true)
     try {
-      await api.deleteWordFolder(folder.id)
+      await api.deleteWordFolder(folder.id, deleteWords)
       if (currentFolderId === folder.id) setCurrentFolderId(null)
+      setDeleteTarget(null)
       await load()
-      notify('Folder deleted')
+      onChanged?.()
+      notify(deleteWords ? 'Folder and its words deleted' : 'Folder deleted')
     } catch (err) {
       notify(err.message, 'error')
+    } finally {
+      setDeleting(false)
     }
   }
 
   const showFolderGrid = !currentFolder && !filtering
   const nothingAtAll = !loading && !error && words.length === 0 && folders.length === 0
+  const deleteCount = deleteTarget ? folderCount(deleteTarget) : 0
 
   return (
     <div className="page">
@@ -680,7 +703,7 @@ export default function Vocabulary({ onChanged, notify }) {
                   <button
                     type="button"
                     className="btn danger ghost small"
-                    onClick={() => deleteFolder(folder)}
+                    onClick={() => setDeleteTarget(folder)}
                   >
                     Delete
                   </button>
@@ -850,6 +873,69 @@ export default function Vocabulary({ onChanged, notify }) {
           )
         })}
       </div>
+
+      {deleteTarget ? (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          onClick={() => {
+            if (!deleting) setDeleteTarget(null)
+          }}
+        >
+          <div className="modal" onClick={(event) => event.stopPropagation()}>
+            <div className="modal-head">
+              <div>
+                <p className="share-eyebrow">Delete folder</p>
+                <h2 className="modal-title">{deleteTarget.name}</h2>
+              </div>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => setDeleteTarget(null)}
+                aria-label="Close"
+                disabled={deleting}
+              >
+                ×
+              </button>
+            </div>
+
+            <p className="share-hint">
+              {deleteCount === 0
+                ? 'This folder is empty. Deleting it cannot be undone.'
+                : `This folder holds ${deleteCount} ${deleteCount === 1 ? 'word' : 'words'}. Choose whether to delete them too.`}
+            </p>
+
+            <div className="share-modal-actions">
+              <button
+                type="button"
+                className="btn ghost"
+                onClick={() => confirmDeleteFolder(false)}
+                disabled={deleting}
+              >
+                {deleting ? 'Working…' : 'Delete folder only'}
+              </button>
+              {deleteCount > 0 ? (
+                <button
+                  type="button"
+                  className="btn danger"
+                  onClick={() => confirmDeleteFolder(true)}
+                  disabled={deleting}
+                >
+                  Delete folder + {deleteCount} {deleteCount === 1 ? 'word' : 'words'}
+                </button>
+              ) : null}
+            </div>
+
+            {deleteCount > 0 ? (
+              <p className="share-modal-note">
+                Deleting the words also removes their translations and review history. This cannot be
+                undone.
+              </p>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
 
       {shareFolder ? (
         <ShareDialog

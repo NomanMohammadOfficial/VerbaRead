@@ -123,6 +123,10 @@ class FolderAssign(BaseModel):
     folder_id: str | None = None
 
 
+class ShareIn(BaseModel):
+    shared_by: str | None = None
+
+
 class LookupIn(BaseModel):
     word: str
     lesson_id: int | None = None
@@ -395,11 +399,17 @@ def update_word_folder(folder_id: str, body: FolderPatch):
 
 
 @app.delete("/api/word-folders/{folder_id}")
-def delete_word_folder(folder_id: str):
-    if not store.word_folder_get(folder_id):
+def delete_word_folder(folder_id: str, delete_words: bool = False):
+    folder = store.word_folder_get(folder_id)
+    if not folder:
         raise HTTPException(status_code=404, detail="Folder not found")
+    removed = 0
+    if delete_words:
+        for word_id in folder.get("word_ids") or []:
+            store.word_delete(int(word_id))
+            removed += 1
     store.word_folder_delete(folder_id)
-    return {"ok": True}
+    return {"ok": True, "deleted_words": removed}
 
 
 @app.get("/api/word-folders/{folder_id}/share")
@@ -410,10 +420,10 @@ def get_word_folder_share(folder_id: str):
 
 
 @app.post("/api/word-folders/{folder_id}/share", status_code=201)
-def create_word_folder_share(folder_id: str):
+def create_word_folder_share(folder_id: str, body: ShareIn | None = None):
     if not store.word_folder_get(folder_id):
         raise HTTPException(status_code=404, detail="Folder not found")
-    share = store.word_folder_share_create(folder_id)
+    share = store.word_folder_share_create(folder_id, body.shared_by if body else None)
     if not share:
         raise HTTPException(status_code=404, detail="Folder not found")
     return share

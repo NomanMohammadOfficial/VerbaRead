@@ -295,6 +295,16 @@ export default function SharedFolder({ token }) {
               <div className="share-hero-copy">
                 <p className="share-eyebrow">Shared vocabulary folder</p>
                 <h1 className="share-title">{data.name || 'Vocabulary list'}</h1>
+                {data.shared_by ? (
+                  <p className="share-byline">
+                    <span className="share-by-avatar" aria-hidden="true">
+                      {data.shared_by.charAt(0)}
+                    </span>
+                    <span>
+                      Shared by <strong>{data.shared_by}</strong>
+                    </span>
+                  </p>
+                ) : null}
                 <p className="share-meta">
                   {words.length} {words.length === 1 ? 'word' : 'words'} · shared with a link
                 </p>

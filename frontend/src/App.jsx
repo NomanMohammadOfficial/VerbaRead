@@ -7,6 +7,7 @@ import Reader from './pages/Reader.jsx'
 import Vocabulary from './pages/Vocabulary.jsx'
 import Practice from './pages/Practice.jsx'
 import Stats from './pages/Stats.jsx'
+import Settings from './pages/Settings.jsx'
 import SharedFolder from './pages/SharedFolder.jsx'
 import Landing from './pages/Landing.jsx'
 
@@ -34,6 +35,17 @@ const ICONS = {
   spark: [
     'M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z',
   ],
+  logout: [
+    'M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3',
+    'M10 8l4 4-4 4',
+    'M14 12H3',
+  ],
+  chevron: ['M14 6l-6 6 6 6'],
+  menu: ['M4 7h16', 'M4 12h16', 'M4 17h16'],
+  settings: [
+    'M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z',
+    'M19.4 13.9a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.03 1.56V20a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.11-1.56 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .34-1.87 1.7 1.7 0 0 0-1.56-1.03H4a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.56-1.11 1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.87.34H10a1.7 1.7 0 0 0 1-1.56V4a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1.03 1.56 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87V10a1.7 1.7 0 0 0 1.56 1H20a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1.03z',
+  ],
 }
 
 const NAV = [
@@ -41,6 +53,7 @@ const NAV = [
   { id: 'words', label: 'Vocabulary', icon: 'words' },
   { id: 'practice', label: 'Practice', icon: 'practice' },
   { id: 'stats', label: 'Stats', icon: 'stats' },
+  { id: 'settings', label: 'Settings', icon: 'settings' },
 ]
 
 function Icon({ name }) {
@@ -69,7 +82,7 @@ function getRouteFromLocation() {
     if (cleanHash === 'home' || cleanHash === 'landing') {
       return { page: 'landing', lessonId: null }
     }
-    if (['words', 'practice', 'stats', 'library'].includes(cleanHash)) {
+    if (['words', 'practice', 'stats', 'library', 'settings'].includes(cleanHash)) {
       return { page: cleanHash, lessonId: null }
     }
   }
@@ -92,6 +105,7 @@ function getRouteFromLocation() {
   if (path === '/words') return { page: 'words', lessonId: null }
   if (path === '/practice') return { page: 'practice', lessonId: null }
   if (path === '/stats') return { page: 'stats', lessonId: null }
+  if (path === '/settings') return { page: 'settings', lessonId: null }
   if (path === '/library') return { page: 'library', lessonId: null }
   if (path === '/home') return { page: 'landing', lessonId: null }
   if (path === '/') return { page: 'landing', lessonId: null }
@@ -136,6 +150,13 @@ function AppShell() {
       return true
     }
   })
+  const [reducedMotion, setReducedMotion] = useState(() => {
+    try {
+      return window.localStorage.getItem('vr:motion') === 'reduced'
+    } catch {
+      return false
+    }
+  })
   const timerRef = useRef(null)
 
   useEffect(() => {
@@ -145,6 +166,15 @@ function AppShell() {
       // ignore storage failures
     }
   }, [navOpen])
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('reduce-motion', reducedMotion)
+    try {
+      window.localStorage.setItem('vr:motion', reducedMotion ? 'reduced' : 'full')
+    } catch {
+      // ignore storage failures
+    }
+  }, [reducedMotion])
 
   useEffect(() => {
     const onPopState = () => {
@@ -227,7 +257,7 @@ function AppShell() {
         <aside className="sidebar">
           <div className="brand">
             <span className="brand-mark">РУ</span>
-            <span>
+            <span className="brand-text">
               <strong>Russian reader</strong>
               <small>Read · tap · remember</small>
             </span>
@@ -238,42 +268,54 @@ function AppShell() {
               aria-label="Hide sidebar"
               title="Hide sidebar"
             >
-              ‹
+              <Icon name="chevron" />
             </button>
           </div>
-          <nav className="nav">
+          <nav className="nav" aria-label="Primary">
+            <span className="nav-label">Workspace</span>
             {NAV.map((item) => (
               <button
                 key={item.id}
                 type="button"
                 className={`nav-item${activePage === item.id ? ' active' : ''}`}
                 onClick={() => goNav(item.id)}
+                aria-current={activePage === item.id ? 'page' : undefined}
               >
                 <Icon name={item.icon} />
-                <span>{item.label}</span>
-                {item.id === 'practice' && due > 0 ? <span className="nav-badge">{due}</span> : null}
+                <span className="nav-text">{item.label}</span>
+                {item.id === 'practice' && due > 0 ? (
+                  <span className="nav-badge">{due > 99 ? '99+' : due}</span>
+                ) : null}
               </button>
             ))}
           </nav>
           <div className="sidebar-foot">
-            <button
-              type="button"
-              className="btn ghost small"
-              onClick={() => api.downloadAnki().catch((err) => notify(err.message, 'error'))}
-            >
-              Export to Anki
-            </button>
             {enabled && session ? (
-              <>
-                <small className="sidebar-user" title={session.user?.email || ''}>
-                  {session.user?.email || 'Signed in'}
-                </small>
-                <button type="button" className="btn ghost small" onClick={signOut}>
-                  Sign out
+              <div className="user-card">
+                <span className="user-avatar" aria-hidden="true">
+                  {(session.user?.email || '?').charAt(0)}
+                </span>
+                <span className="user-meta">
+                  <strong title={session.user?.email || ''}>
+                    {session.user?.email || 'Signed in'}
+                  </strong>
+                  <small>Signed in</small>
+                </span>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  onClick={signOut}
+                  aria-label="Sign out"
+                  title="Sign out"
+                >
+                  <Icon name="logout" />
                 </button>
-              </>
+              </div>
             ) : (
-              <small>Local · SQLite</small>
+              <div className="storage-chip">
+                <span className="dot" aria-hidden="true" />
+                Local · SQLite
+              </div>
             )}
           </div>
         </aside>
@@ -285,7 +327,7 @@ function AppShell() {
           aria-label="Show sidebar"
           title="Show sidebar"
         >
-          ☰
+          <Icon name="menu" />
         </button>
       )}
 
@@ -306,6 +348,15 @@ function AppShell() {
         {page === 'words' ? <Vocabulary onChanged={refreshStats} notify={notify} /> : null}
         {page === 'practice' ? <Practice onChanged={refreshStats} notify={notify} /> : null}
         {page === 'stats' ? <Stats stats={stats} refreshStats={refreshStats} notify={notify} /> : null}
+        {page === 'settings' ? (
+          <Settings
+            notify={notify}
+            navOpen={navOpen}
+            onNavOpenChange={setNavOpen}
+            reducedMotion={reducedMotion}
+            onReducedMotionChange={setReducedMotion}
+          />
+        ) : null}
       </main>
 
       {toast ? (
