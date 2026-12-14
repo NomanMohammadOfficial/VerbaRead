@@ -8,6 +8,7 @@ import Vocabulary from './pages/Vocabulary.jsx'
 import Practice from './pages/Practice.jsx'
 import Stats from './pages/Stats.jsx'
 import SharedFolder from './pages/SharedFolder.jsx'
+import Landing from './pages/Landing.jsx'
 
 const ICONS = {
   library: [
@@ -65,6 +66,9 @@ function getRouteFromLocation() {
       return { page: 'share', lessonId: null, shareToken: matchShareHash[1] }
     }
     const cleanHash = hash.replace(/^#\/?/, '')
+    if (cleanHash === 'home' || cleanHash === 'landing') {
+      return { page: 'landing', lessonId: null }
+    }
     if (['words', 'practice', 'stats', 'library'].includes(cleanHash)) {
       return { page: cleanHash, lessonId: null }
     }
@@ -88,6 +92,9 @@ function getRouteFromLocation() {
   if (path === '/words') return { page: 'words', lessonId: null }
   if (path === '/practice') return { page: 'practice', lessonId: null }
   if (path === '/stats') return { page: 'stats', lessonId: null }
+  if (path === '/library') return { page: 'library', lessonId: null }
+  if (path === '/home') return { page: 'landing', lessonId: null }
+  if (path === '/') return { page: 'landing', lessonId: null }
   return { page: 'library', lessonId: null }
 }
 
@@ -95,7 +102,9 @@ function updateBrowserUrl(toPage, toLessonId = null) {
   let targetUrl = '/'
   if (toPage === 'reader' && toLessonId) {
     targetUrl = `/reader/${toLessonId}`
-  } else if (toPage && toPage !== 'library') {
+  } else if (toPage === 'landing') {
+    targetUrl = '/'
+  } else if (toPage) {
     targetUrl = `/${toPage}`
   }
 
@@ -202,6 +211,10 @@ function AppShell() {
         <div className="state-card">Loading…</div>
       </div>
     )
+  }
+
+  if (page === 'landing') {
+    return <Landing signedIn={!enabled || Boolean(session)} onStart={() => go('library')} />
   }
 
   if (enabled && !session) {

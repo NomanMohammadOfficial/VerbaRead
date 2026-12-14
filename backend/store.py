@@ -33,6 +33,10 @@ _current_user = contextvars.ContextVar("verbaread_user_id", default=None)
 _seed_lock = threading.Lock()
 _seeded = set()
 
+_profile_lock = threading.Lock()
+_profiles = {}
+_PROFILE_TTL = 600
+
 
 class StoreError(RuntimeError):
     pass
@@ -358,19 +362,50 @@ def word_query(status=None, q=None, due=None, limit=100):
     )
 
 
-def word_due():
+def word_due(word_ids=None, status=None, limit=None, only_due=True):
     ts = now()
+    ids = None
+    if word_ids is not None:
+        ids = []
+        for value in word_ids:
+            try:
+                item = int(value)
+            except (TypeError, ValueError):
+                continue
+            if item not in ids:
+                ids.append(item)
+        if not ids:
+            return []
     if REMOTE:
         params = _scoped({
-            "select": "id,lemma,surface,translation,status,reps",
+            "select": WORD_COLUMNS,
             "order": "due_at.asc.nullsfirst,lemma.asc",
-            "or": f"(due_at.is.null,due_at.lte.{ts})",
         })
+        if only_due:
+            params["or"] = f"(due_at.is.null,due_at.lte.{ts})"
+        if ids is not None:
+            params["id"] = f"in.({','.join(str(i) for i in ids)})"
+        if status is not None:
+            params["status"] = f"eq.{status}"
+        if limit is not None:
+            params["limit"] = str(limit)
         return _fetch("words", params)
-    return db.rows(
-        "SELECT id, lemma, surface, translation, status, reps FROM words WHERE user_id = ? AND (due_at IS NULL OR due_at <= ?) ORDER BY due_at ASC, lemma ASC",
-        (_uid(), ts),
-    )
+    conds = ["user_id = ?"]
+    args = [_uid()]
+    if only_due:
+        conds.append("(due_at IS NULL OR due_at <= ?)")
+        args.append(ts)
+    if ids is not None:
+        conds.append(f"id IN ({','.join('?' for _ in ids)})")
+        args.extend(ids)
+    if status is not None:
+        conds.append("status = ?")
+        args.append(status)
+    sql = f"SELECT {WORD_COLUMNS} FROM words WHERE {' AND '.join(conds)} ORDER BY due_at ASC, lemma ASC"
+    if limit is not None:
+        sql += " LIMIT ?"
+        args.append(limit)
+    return db.rows(sql, args)
 
 
 def word_status_counts():
@@ -757,7 +792,7 @@ def _folder_get_for(user_id, source, folder_id, ids_key):
     return None
 
 
-def _words_for_owner(user_id, word_ids):
+def _words_for_owner(user_id, word_ids, columns="id,lemma,surface,translation,grammar"):
     ids = []
     for value in word_ids or []:
         try:
@@ -770,14 +805,14 @@ def _words_for_owner(user_id, word_ids):
         return []
     if REMOTE:
         rows = _fetch("words", {
-            "select": "id,lemma,surface,translation,grammar",
+            "select": columns,
             "user_id": f"eq.{user_id}",
             "id": f"in.({','.join(str(i) for i in ids)})",
         })
     else:
         marks = ",".join("?" for _ in ids)
         rows = db.rows(
-            f"SELECT id, lemma, surface, translation, grammar FROM words WHERE user_id = ? AND id IN ({marks})",
+            f"SELECT {columns} FROM words WHERE user_id = ? AND id IN ({marks})",
             (user_id, *ids),
         )
     by_id = {row["id"]: row for row in rows}

@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import time
@@ -676,9 +677,27 @@ def delete_word(word_id: int):
 
 
 @app.get("/api/practice/due")
-def practice_due(limit: int = 20):
-    limit = max(1, min(100, int(limit)))
-    words = store.word_due()[:limit]
+def practice_due(
+    limit: int = 20,
+    folder_id: str | None = None,
+    status: int | None = None,
+    scope: Literal["due", "all"] = "due",
+):
+    limit = max(1, min(200, int(limit)))
+    word_ids = None
+    if folder_id:
+        folder = store.word_folder_get(folder_id)
+        if not folder:
+            raise HTTPException(status_code=404, detail="Folder not found")
+        word_ids = folder.get("word_ids") or []
+    if status is not None:
+        status = max(0, min(4, int(status)))
+    words = store.word_due(
+        word_ids=word_ids,
+        status=status,
+        limit=limit,
+        only_due=scope != "all",
+    )
     latest = store.context_latest_many([word["id"] for word in words])
     ts = store.now()
     for word in words:
@@ -1016,6 +1035,44 @@ async def text_to_speech(text: str, voice: str = "ru-RU-SvetlanaNeural"):
         raise HTTPException(status_code=502, detail=f"TTS service unavailable: {exc}")
 
     raise HTTPException(status_code=500, detail="Could not generate TTS audio")
+
+
+@app.get("/api/tts/timeline")
+async def text_to_speech_timeline(text: str, voice: str = "ru-RU-SvetlanaNeural"):
+    cleaned = (text or "").strip()
+    if not cleaned:
+        raise HTTPException(status_code=400, detail="Text required")
+    if edge_tts is None:
+        raise HTTPException(status_code=503, detail="Timed speech is unavailable")
+
+    cleaned = cleaned[:600]
+
+    try:
+        communicate = edge_tts.Communicate(cleaned, voice)
+        audio = []
+        boundaries = []
+        async for chunk in communicate.stream():
+            if chunk["type"] == "audio":
+                audio.append(chunk["data"])
+            elif chunk["type"] == "SentenceBoundary":
+                boundaries.append(
+                    {
+                        "text": chunk.get("text") or "",
+                        "offset": round((chunk.get("offset") or 0) / 10_000_000, 3),
+                        "duration": round((chunk.get("duration") or 0) / 10_000_000, 3),
+                    }
+                )
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"TTS service unavailable: {exc}") from exc
+
+    if not audio:
+        raise HTTPException(status_code=502, detail="TTS service returned no audio")
+
+    return {
+        "media_type": "audio/mpeg",
+        "audio": base64.b64encode(b"".join(audio)).decode("ascii"),
+        "boundaries": boundaries,
+    }
 
 
 @app.get("/api/youtube")

@@ -2,12 +2,28 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../api.js'
 import { STATUSES } from '../statuses.js'
 import { loadYouTubeApi } from '../yt.js'
-import { buildMediaMap, ordinalAtTime, wordTiming } from '../timing.js'
+import { buildMediaMap, boundaryChars, buildSpeechTimeline, charAtSpeechTime, ordinalAtTime, speechTimeForChar, textChunks, wordTiming } from '../timing.js'
 import WordPanel from '../components/WordPanel.jsx'
 import PhrasePanel from '../components/PhrasePanel.jsx'
 
 const RATES = [0.7, 0.85, 1, 1.15, 1.3]
 const CPS = 14
+
+function audioDuration(url) {
+  return new Promise((resolve) => {
+    const probe = new Audio()
+    probe.preload = 'metadata'
+    const finish = (value) => {
+      probe.onloadedmetadata = null
+      probe.onerror = null
+      probe.src = ''
+      resolve(value)
+    }
+    probe.onloadedmetadata = () => finish(Number.isFinite(probe.duration) ? probe.duration : 0)
+    probe.onerror = () => finish(0)
+    probe.src = url
+  })
+}
 
 function pickRussianVoice() {
   if (typeof window === 'undefined' || !window.speechSynthesis) return null
@@ -34,6 +50,7 @@ export default function Reader({ lessonId, onBack, onChanged, notify }) {
   const [activeIndex, setActiveIndex] = useState(-1)
   const [rate, setRate] = useState(1)
   const [mediaError, setMediaError] = useState('')
+  const [preparing, setPreparing] = useState(false)
   const [dragging, setDragging] = useState(false)
   const [dragRange, setDragRange] = useState(null)
 
@@ -57,6 +74,10 @@ export default function Reader({ lessonId, onBack, onChanged, notify }) {
   const pausedRef = useRef(false)
   const pauseTimerRef = useRef(null)
   const ttsAudioRef = useRef(null)
+  const timedAudioRef = useRef(null)
+  const timelineRef = useRef(null)
+  const speechFallbackRef = useRef(false)
+  const speechTokenRef = useRef(0)
   const dragRef = useRef({ active: false, start: -1, end: -1 })
   const suppressClickRef = useRef(false)
 
@@ -156,11 +177,13 @@ export default function Reader({ lessonId, onBack, onChanged, notify }) {
   )
 
   const stopSpeech = useCallback(() => {
+    speechTokenRef.current += 1
     if (typeof window !== 'undefined' && window.speechSynthesis) window.speechSynthesis.cancel()
     if (ttsAudioRef.current) {
       ttsAudioRef.current.pause()
       ttsAudioRef.current = null
     }
+    if (timedAudioRef.current) timedAudioRef.current.pause()
     utterRef.current = null
     pausedRef.current = false
   }, [])
@@ -240,6 +263,117 @@ export default function Reader({ lessonId, onBack, onChanged, notify }) {
     [setActiveAtChar, wordEndForChar],
   )
 
+  const prepareTimedAudio = useCallback(async (text) => {
+    const cached = timelineRef.current
+    if (cached && cached.text === text) return cached
+    const chunks = textChunks(text)
+    if (!chunks.length) throw new Error('Nothing to read')
+    const results = new Array(chunks.length)
+    let cursor = 0
+    async function worker() {
+      while (cursor < chunks.length) {
+        const position = cursor
+        cursor += 1
+        results[position] = await api.ttsTimeline(chunks[position].text)
+      }
+    }
+    await Promise.all([worker(), worker(), worker()])
+
+    const blobs = []
+    const segments = []
+    for (let position = 0; position < chunks.length; position += 1) {
+      const chunk = chunks[position]
+      const payload = results[position]
+      if (!payload?.audio) throw new Error('Timed speech is unavailable')
+      const bytes = Uint8Array.from(atob(payload.audio), (char) => char.charCodeAt(0))
+      const blob = new Blob([bytes], { type: payload.media_type || 'audio/mpeg' })
+      const url = URL.createObjectURL(blob)
+      let duration = await audioDuration(url)
+      URL.revokeObjectURL(url)
+      const boundaries = boundaryChars(chunk.text, payload.boundaries || [])
+      const last = boundaries[boundaries.length - 1]
+      if (!duration) duration = last ? last.offset + last.duration : chunk.text.length / CPS
+      segments.push({ start: chunk.start, text: chunk.text, duration, boundaries })
+      blobs.push(blob)
+    }
+
+    const plan = {
+      text,
+      url: URL.createObjectURL(new Blob(blobs, { type: 'audio/mpeg' })),
+      timeline: buildSpeechTimeline(segments),
+    }
+    if (timelineRef.current?.url) URL.revokeObjectURL(timelineRef.current.url)
+    timelineRef.current = plan
+    return plan
+  }, [])
+
+  const startTimedSpeech = useCallback(
+    async (from) => {
+      speechTokenRef.current += 1
+      const token = speechTokenRef.current
+      setPreparing(true)
+      setMediaError('')
+      try {
+        const plan = await prepareTimedAudio(textRef.current)
+        if (token !== speechTokenRef.current) return
+        let audio = timedAudioRef.current
+        if (!audio) {
+          audio = new Audio()
+          audio.preload = 'auto'
+          audio.addEventListener('ended', () => {
+            playingRef.current = false
+            setPlaying(false)
+            setActiveIndex(-1)
+            charPosRef.current = textRef.current.length
+          })
+          timedAudioRef.current = audio
+        }
+        if (audio.src !== plan.url) audio.src = plan.url
+        audio.playbackRate = rateRef.current
+        const at = speechTimeForChar(plan.timeline, from)
+        if (!Number.isFinite(audio.currentTime) || Math.abs(audio.currentTime - at) > 0.08) {
+          audio.currentTime = at
+        }
+        speechFallbackRef.current = false
+        playingRef.current = true
+        setPlaying(true)
+        charPosRef.current = from
+        audio.play().catch(() => {
+          speechFallbackRef.current = true
+          speakRange(from, textRef.current.length)
+        })
+      } catch (err) {
+        if (token !== speechTokenRef.current) return
+        setMediaError(err.message || 'Could not prepare speech')
+        speechFallbackRef.current = true
+        speakRange(from, textRef.current.length)
+      } finally {
+        setPreparing(false)
+      }
+    },
+    [prepareTimedAudio, speakRange],
+  )
+
+  useEffect(() => {
+    if (!playing || mode !== 'tts') return undefined
+    let frame
+    const tick = () => {
+      if (speechFallbackRef.current) return
+      const audio = timedAudioRef.current
+      const plan = timelineRef.current
+      if (audio && plan) {
+        const char = charAtSpeechTime(plan.timeline, audio.currentTime)
+        if (char !== null) {
+          charPosRef.current = char
+          setActiveAtChar(char)
+        }
+      }
+      frame = requestAnimationFrame(tick)
+    }
+    frame = requestAnimationFrame(tick)
+    return () => cancelAnimationFrame(frame)
+  }, [playing, mode, setActiveAtChar])
+
   useEffect(() => {
     if (mode !== 'youtube' || !lesson?.youtube_id) return undefined
     const host = hostRef.current
@@ -310,6 +444,7 @@ export default function Reader({ lessonId, onBack, onChanged, notify }) {
     }
     if (mode === 'tts') {
       const timer = setInterval(() => {
+        if (!speechFallbackRef.current) return
         const anchor = anchorRef.current
         const nowTs = performance.now()
         const elapsed = (nowTs - anchor.time) / 1000
@@ -366,6 +501,11 @@ export default function Reader({ lessonId, onBack, onChanged, notify }) {
       if (typeof window !== 'undefined' && window.speechSynthesis) {
         window.speechSynthesis.cancel()
       }
+      if (timedAudioRef.current) {
+        timedAudioRef.current.pause()
+        timedAudioRef.current.src = ''
+      }
+      if (timelineRef.current?.url) URL.revokeObjectURL(timelineRef.current.url)
     }
   }, [])
 
@@ -404,19 +544,25 @@ export default function Reader({ lessonId, onBack, onChanged, notify }) {
       return
     }
     const synth = typeof window !== 'undefined' ? window.speechSynthesis : null
-    if (!synth) {
+    if (speechFallbackRef.current && !synth) {
       setMediaError('This browser has no speech synthesis')
       return
     }
-    if (pausedRef.current) {
-      pausedRef.current = false
-      speakRange(wordStartForChar(charPosRef.current), textRef.current.length)
+    const text = textRef.current
+    if (!text) return
+    if (speechFallbackRef.current) {
+      if (pausedRef.current) {
+        pausedRef.current = false
+        speakRange(wordStartForChar(charPosRef.current), text.length)
+        return
+      }
+      const from = charPosRef.current >= text.length ? 0 : wordStartForChar(charPosRef.current)
+      speakRange(from, text.length)
       return
     }
-    const text = textRef.current
     const from = charPosRef.current >= text.length ? 0 : wordStartForChar(charPosRef.current)
-    speakRange(from, text.length)
-  }, [mode, speakRange, wordStartForChar])
+    startTimedSpeech(from)
+  }, [mode, speakRange, startTimedSpeech, wordStartForChar])
 
   function pause() {
     if (mode === 'youtube') {
@@ -426,6 +572,12 @@ export default function Reader({ lessonId, onBack, onChanged, notify }) {
     }
     if (mode === 'audio') {
       audioRef.current?.pause()
+      return
+    }
+    if (!speechFallbackRef.current) {
+      timedAudioRef.current?.pause()
+      playingRef.current = false
+      setPlaying(false)
       return
     }
     if (!playingRef.current) return
@@ -460,7 +612,12 @@ export default function Reader({ lessonId, onBack, onChanged, notify }) {
     }
     charPosRef.current = 0
     pausedRef.current = false
-    speakRange(0, textRef.current.length)
+    if (speechFallbackRef.current) {
+      speakRange(0, textRef.current.length)
+      return
+    }
+    if (timedAudioRef.current) timedAudioRef.current.currentTime = 0
+    startTimedSpeech(0)
   }
 
   function changeRate(value) {
@@ -472,10 +629,15 @@ export default function Reader({ lessonId, onBack, onChanged, notify }) {
       return
     }
     if (mode === 'audio') {
-      if (audioRef.current) audioRef.current.playbackRate = value
-      return
+      if (audioRef.current) {
+        audioRef.current.playbackRate = value
+        return
+      }
     }
-    if (playingRef.current) speakRange(wordStartForChar(charPosRef.current), textRef.current.length)
+    if (timedAudioRef.current) timedAudioRef.current.playbackRate = value
+    if (speechFallbackRef.current && playingRef.current) {
+      speakRange(wordStartForChar(charPosRef.current), textRef.current.length)
+    }
   }
 
   function playWord(index) {
@@ -796,8 +958,8 @@ export default function Reader({ lessonId, onBack, onChanged, notify }) {
           ) : null}
 
           <div className="audiobar">
-            <button type="button" className="btn primary play" onClick={play} disabled={playing}>
-              Play
+            <button type="button" className="btn primary play" onClick={play} disabled={playing || preparing}>
+              {preparing ? 'Preparing…' : 'Play'}
             </button>
             <button type="button" className="btn ghost small" onClick={pause} disabled={!playing}>
               Pause
@@ -827,7 +989,9 @@ export default function Reader({ lessonId, onBack, onChanged, notify }) {
                 ? 'Video follows the text'
                 : mode === 'audio'
                   ? 'Audio follows the text'
-                  : 'Browser voice'}
+                  : preparing
+                    ? 'Preparing audio…'
+                    : 'Neural voice'}
             </span>
           </div>
 

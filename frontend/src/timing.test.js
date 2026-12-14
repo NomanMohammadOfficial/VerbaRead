@@ -1,6 +1,17 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { buildMediaMap, cueWords, lessonWords, ordinalAtTime, wordTiming } from './timing.js'
+import {
+  boundaryChars,
+  buildMediaMap,
+  buildSpeechTimeline,
+  charAtSpeechTime,
+  cueWords,
+  lessonWords,
+  ordinalAtTime,
+  speechTimeForChar,
+  textChunks,
+  wordTiming,
+} from './timing.js'
 
 function tokensFrom(words) {
   const tokens = []
@@ -107,4 +118,67 @@ test('wordTiming returns the span of one word', () => {
   assert.ok(Math.abs(last.start - (2 * 16) / 21) < 0.001)
   assert.ok(Math.abs(last.end - 2) < 0.001)
   assert.equal(wordTiming(ranges, 9), null)
+})
+
+test('textChunks keeps offsets and splits on sentence ends', () => {
+  const text = 'Первое предложение. Второе предложение! Третье? '.repeat(3).trim()
+  const chunks = textChunks(text, 60)
+  assert.ok(chunks.length >= 3)
+  assert.equal(chunks[0].start, 0)
+  chunks.forEach((chunk, position) => {
+    assert.equal(text.slice(chunk.start, chunk.end), chunk.text)
+    if (position) assert.ok(chunk.start >= chunks[position - 1].end)
+  })
+  const rebuilt = chunks.map((chunk) => chunk.text).join(' ')
+  assert.ok(rebuilt.includes('Первое предложение.'))
+})
+
+test('textChunks never loses a word of a long sentence', () => {
+  const text = 'слово '.repeat(200).trim()
+  const chunks = textChunks(text, 60)
+  const joined = chunks.map((chunk) => chunk.text).join(' ')
+  assert.equal(joined.replace(/\s+/g, ' '), text)
+})
+
+test('boundaryChars maps sentence marks onto the chunk text', () => {
+  const text = 'Привет мир. Как дела?'
+  const marks = boundaryChars(text, [
+    { offset: 0, duration: 1.5, text: 'Привет мир.' },
+    { offset: 1.6, duration: 1.2, text: 'Как дела?' },
+  ])
+  assert.deepEqual(marks.map((mark) => mark.charStart), [0, 12])
+  assert.equal(marks[1].charEnd, text.length)
+})
+
+test('speech timeline maps time to characters and back', () => {
+  const segments = [
+    {
+      start: 0,
+      text: 'Один два. Три.',
+      duration: 4,
+      boundaries: boundaryChars('Один два. Три.', [
+        { offset: 0, duration: 2, text: 'Один два.' },
+        { offset: 2.2, duration: 1.8, text: 'Три.' },
+      ]),
+    },
+  ]
+  const timeline = buildSpeechTimeline(segments)
+  assert.equal(timeline.sentences.length, 2)
+  assert.equal(charAtSpeechTime(timeline, 0), 0)
+  assert.equal(charAtSpeechTime(timeline, 1.9), 8)
+  assert.equal(charAtSpeechTime(timeline, 2.3), 10)
+  assert.equal(charAtSpeechTime(timeline, 4), 13)
+  const resume = speechTimeForChar(timeline, 10)
+  assert.ok(resume >= 2.2 && resume < 2.5)
+  assert.equal(speechTimeForChar(timeline, 999), 4)
+})
+
+test('speech timeline falls back to whole-segment marks', () => {
+  const timeline = buildSpeechTimeline([
+    { start: 0, text: 'Без границ.', duration: 2, boundaries: [] },
+    { start: 11, text: 'Ещё.', duration: 1, boundaries: [] },
+  ])
+  assert.equal(timeline.sentences.length, 2)
+  assert.equal(timeline.sentences[1].charStart, 11)
+  assert.equal(timeline.duration, 3)
 })

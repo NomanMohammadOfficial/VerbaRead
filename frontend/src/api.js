@@ -98,12 +98,14 @@ export const api = {
       headers: { 'Content-Type': file.type || 'application/octet-stream' },
       body: file,
     }),
-  practiceDue: (limit = 20) => request(`/practice/due${query({ limit })}`),
+  practiceDue: (params = {}) => request(`/practice/due${query(params)}`),
   grade: (id, grade) => request(`/practice/${id}`, { method: 'POST', body: { grade } }),
   stats: () => request('/stats'),
   youtube: (url) => request(`/youtube${query({ url })}`),
   translate: (text, target = 'en') => request(`/translate${query({ text, target })}`),
   ttsUrl: (text, voice = 'ru-RU-SvetlanaNeural') => `${BASE}/tts${query({ text, voice })}`,
+  ttsTimeline: (text, voice = 'ru-RU-SvetlanaNeural') =>
+    request(`/tts/timeline${query({ text, voice })}`),
   me: () => request('/me'),
   async downloadAnki() {
     const response = await fetch(`${BASE}/export/anki`, { headers: authHeaders() })

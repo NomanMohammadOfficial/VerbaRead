@@ -373,6 +373,7 @@ export default function Vocabulary({ onChanged, notify }) {
   const [creatingFolder, setCreatingFolder] = useState(false)
   const [newFolderName, setNewFolderName] = useState('')
   const [shareFolder, setShareFolder] = useState(null)
+  const [menuFor, setMenuFor] = useState(null)
   const [currentFolderId, setCurrentFolderId] = useState(() => {
     try {
       return window.sessionStorage.getItem('vr:wfolder') || null
@@ -390,6 +391,22 @@ export default function Vocabulary({ onChanged, notify }) {
       // ignore storage failures
     }
   }, [currentFolderId])
+
+  useEffect(() => {
+    if (menuFor === null) return undefined
+    const onPointer = (event) => {
+      if (!event.target.closest?.('.word-menu')) setMenuFor(null)
+    }
+    const onKey = (event) => {
+      if (event.key === 'Escape') setMenuFor(null)
+    }
+    document.addEventListener('mousedown', onPointer)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('mousedown', onPointer)
+      document.removeEventListener('keydown', onKey)
+    }
+  }, [menuFor])
 
   const load = useCallback(async () => {
     setError('')
@@ -767,21 +784,6 @@ export default function Vocabulary({ onChanged, notify }) {
               <div className="word-actions">
                 <span className="dot-label">{word.due_label}</span>
                 {word.context_count ? <span className="dot-label">{word.context_count} ctx</span> : null}
-                {folders.length > 0 ? (
-                  <select
-                    className="select folder-select"
-                    aria-label={`Move ${word.lemma} to a folder`}
-                    value={folderValue}
-                    onChange={(event) => moveWord(word.id, event.target.value || null)}
-                  >
-                    <option value="">No folder</option>
-                    {folders.map((folder) => (
-                      <option key={folder.id} value={folder.id}>
-                        {folder.name}
-                      </option>
-                    ))}
-                  </select>
-                ) : null}
                 <select
                   className={`select status-select st-${word.status}`}
                   value={word.status}
@@ -794,9 +796,55 @@ export default function Vocabulary({ onChanged, notify }) {
                     </option>
                   ))}
                 </select>
-                <button type="button" className="btn danger ghost small" onClick={() => removeWord(word)}>
-                  Remove
-                </button>
+                <div className="word-menu">
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    aria-label={`Options for ${word.lemma}`}
+                    aria-haspopup="menu"
+                    aria-expanded={menuFor === word.id}
+                    onClick={() => setMenuFor(menuFor === word.id ? null : word.id)}
+                  >
+                    ⋯
+                  </button>
+                  {menuFor === word.id ? (
+                    <div className="word-menu-pop" role="menu">
+                      {folders.length > 0 ? (
+                        <label className="word-menu-field">
+                          <span className="field-label">Folder</span>
+                          <select
+                            className="select"
+                            value={folderValue}
+                            onChange={(event) => {
+                              setMenuFor(null)
+                              moveWord(word.id, event.target.value || null)
+                            }}
+                          >
+                            <option value="">No folder</option>
+                            {folders.map((folder) => (
+                              <option key={folder.id} value={folder.id}>
+                                {folder.name}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                      ) : (
+                        <span className="word-menu-hint">No folders yet.</span>
+                      )}
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="word-menu-item danger"
+                        onClick={() => {
+                          setMenuFor(null)
+                          removeWord(word)
+                        }}
+                      >
+                        Remove word
+                      </button>
+                    </div>
+                  ) : null}
+                </div>
               </div>
             </div>
           )

@@ -161,3 +161,117 @@ export function wordTiming(ranges, ordinal) {
   }
   return { start, end: Math.max(start + 0.12, end) }
 }
+
+export function textChunks(text, maxLength = 420) {
+  const source = String(text || '')
+  const limit = Math.max(60, maxLength)
+  const chunks = []
+  let start = 0
+  while (start < source.length) {
+    let end = Math.min(source.length, start + limit)
+    if (end < source.length) {
+      const slice = source.slice(start, end)
+      const boundary = Math.max(
+        slice.lastIndexOf('. '),
+        slice.lastIndexOf('! '),
+        slice.lastIndexOf('? '),
+        slice.lastIndexOf('… '),
+        slice.lastIndexOf('\n'),
+      )
+      if (boundary > limit * 0.35) {
+        end = start + boundary + 1
+      } else {
+        const space = slice.lastIndexOf(' ')
+        if (space > 0) end = start + space
+      }
+    }
+    const value = source.slice(start, end)
+    if (value.trim()) chunks.push({ start, end, text: value })
+    start = end
+    while (start < source.length && /\s/.test(source[start])) start += 1
+  }
+  return chunks
+}
+
+export function boundaryChars(text, boundaries) {
+  const source = String(text || '')
+  const marks = Array.isArray(boundaries) ? boundaries : []
+  const last = marks[marks.length - 1]
+  const total = last ? Number(last.offset || 0) + Number(last.duration || 0) : 0
+  let cursor = 0
+  return marks.map((mark, position) => {
+    const needle = String(mark.text || '').trim()
+    let at = needle ? source.indexOf(needle, cursor) : -1
+    if (at < 0 && needle) at = source.indexOf(needle)
+    if (at < 0) {
+      const share = total > 0 ? Number(mark.offset || 0) / total : position / Math.max(1, marks.length)
+      at = Math.max(cursor, Math.round(share * source.length))
+    }
+    const charEnd = Math.min(source.length, at + Math.max(needle.length, 1))
+    cursor = charEnd
+    return {
+      offset: Number(mark.offset || 0),
+      duration: Number(mark.duration || 0),
+      charStart: at,
+      charEnd,
+    }
+  })
+}
+
+export function buildSpeechTimeline(segments) {
+  const sentences = []
+  let base = 0
+  ;(segments || []).forEach((segment) => {
+    const duration = Math.max(0.2, Number(segment.duration) || 0)
+    const marks = segment.boundaries?.length
+      ? segment.boundaries
+      : [{ offset: 0, duration, charStart: 0, charEnd: Math.max(1, (segment.text || '').length) }]
+    marks.forEach((mark) => {
+      const start = base + Math.max(0, Number(mark.offset) || 0)
+      const span = Math.max(0.2, Number(mark.duration) || 0)
+      sentences.push({
+        start,
+        end: Math.min(base + duration, start + span),
+        charStart: segment.start + mark.charStart,
+        charEnd: segment.start + mark.charEnd,
+      })
+    })
+    base += duration
+  })
+  return { sentences, duration: base }
+}
+
+export function charAtSpeechTime(timeline, time) {
+  const list = timeline?.sentences || []
+  if (!list.length) return null
+  let low = 0
+  let high = list.length - 1
+  let found = 0
+  while (low <= high) {
+    const mid = (low + high) >> 1
+    if (list[mid].start <= time) {
+      found = mid
+      low = mid + 1
+    } else {
+      high = mid - 1
+    }
+  }
+  const sentence = list[found]
+  const span = Math.max(0.2, sentence.end - sentence.start)
+  const frac = Math.max(0, Math.min(0.999, (time - sentence.start) / span))
+  const length = Math.max(1, sentence.charEnd - sentence.charStart)
+  return Math.floor(sentence.charStart + frac * length)
+}
+
+export function speechTimeForChar(timeline, char) {
+  const list = timeline?.sentences || []
+  if (!list.length) return 0
+  for (const sentence of list) {
+    if (char < sentence.charEnd) {
+      const length = Math.max(1, sentence.charEnd - sentence.charStart)
+      const frac = Math.max(0, Math.min(1, (char - sentence.charStart) / length))
+      return sentence.start + frac * Math.max(0.2, sentence.end - sentence.start)
+    }
+  }
+  return list[list.length - 1].end
+}
