@@ -43,6 +43,27 @@ def video_id(url: str) -> str | None:
     return None
 
 
+def video_title(video: str) -> str | None:
+    """Fetch a video's title from YouTube's public oEmbed endpoint.
+
+    oEmbed is not subject to the caption anti-bot checks, so it works from
+    cloud hosts even when transcript fetching is blocked.
+    """
+    vid = video_id(video) or video
+    try:
+        response = requests.get(
+            "https://www.youtube.com/oembed",
+            params={"url": f"https://www.youtube.com/watch?v={vid}", "format": "json"},
+            timeout=10,
+        )
+        if response.ok:
+            title = (response.json().get("title") or "").strip()
+            return title or None
+    except Exception:
+        return None
+    return None
+
+
 def _snips(payload) -> list[dict]:
     if hasattr(payload, "snippets"):
         items = payload.snippets

@@ -108,7 +108,9 @@ export default function Library({ onOpenLesson, notify }) {
     try {
       const result = await api.youtube(url.trim())
       setPreview(result)
-      if (!title.trim()) setTitle(`YouTube ${result.videoId}`)
+      if (!title.trim() && (result.title || result.videoId)) {
+        setTitle(result.title || `YouTube ${result.videoId}`)
+      }
       if (result.cues?.length) {
         notify(`${result.cues.length} cues (${result.language || 'auto'})`)
       } else {
@@ -124,11 +126,8 @@ export default function Library({ onOpenLesson, notify }) {
 
   async function importLesson(event) {
     event.preventDefault()
-    if (!title.trim()) {
-      notify('Give this lesson a title', 'error')
-      return
-    }
-    const body = { title: title.trim() }
+    const body = {}
+    if (title.trim()) body.title = title.trim()
     if (currentFolder) body.folder_id = currentFolder.id
     if (tab === 'youtube') {
       if (!url.trim()) {
@@ -143,9 +142,20 @@ export default function Library({ onOpenLesson, notify }) {
         body.cues = []
       } else if (preview?.cues?.length) {
         body.cues = preview.cues
+        if (!body.title && preview.title) body.title = preview.title
       } else {
-        notify('Fetch the transcript or paste the text for this video', 'error')
-        return
+        // Fetch automatically on Add; add the video even if no transcript is found.
+        setFetching(true)
+        try {
+          const result = await api.youtube(url.trim())
+          setPreview(result)
+          if (result.cues?.length) body.cues = result.cues
+          if (!body.title && result.title) body.title = result.title
+        } catch {
+          // ignore: still add the video below
+        } finally {
+          setFetching(false)
+        }
       }
     } else {
       if (text.trim().length < 20) {
@@ -307,11 +317,11 @@ export default function Library({ onOpenLesson, notify }) {
         ) : null}
 
         <label className="field">
-          <span className="field-label">Title</span>
+          <span className="field-label">{tab === 'youtube' ? 'Title (optional — auto from video)' : 'Title (optional)'}</span>
           <input
             className="input"
             value={title}
-            placeholder="В гостях у бабушки"
+            placeholder={tab === 'youtube' ? 'Filled from the video — rename later' : 'В гостях у бабушки'}
             onChange={(event) => setTitle(event.target.value)}
           />
         </label>
@@ -382,8 +392,8 @@ export default function Library({ onOpenLesson, notify }) {
         </label>
 
         <div className="head-actions">
-          <button type="submit" className="btn primary" disabled={saving}>
-            {saving ? 'Adding…' : 'Add lesson'}
+          <button type="submit" className="btn primary" disabled={saving || fetching}>
+            {saving ? 'Adding…' : fetching ? 'Fetching transcript…' : 'Add lesson'}
           </button>
         </div>
       </form>

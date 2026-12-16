@@ -260,27 +260,26 @@ def create_lesson(body: LessonIn):
         video = transcripts.video_id(body.youtube_url or "") or transcripts.video_id(text)
         if not video:
             raise HTTPException(status_code=400, detail="Could not find a YouTube video id in that URL")
-        transcript_hint = None
-        if not cues:
+        if not cues and not text:
             fetched = transcripts.fetch(video)
             cues = fetched.get("cues") or []
-            transcript_hint = fetched.get("error")
-            if not text and cues:
+            if cues:
                 text = " ".join(cue["text"] for cue in cues)
         if cues and not text:
             text = " ".join(cue["text"] for cue in cues)
-        if not text:
-            raise HTTPException(
-                status_code=422,
-                detail=transcript_hint
-                or "No transcript found for this video. Paste the Russian transcript text instead.",
-            )
-    if not text:
+        # A YouTube lesson with no transcript is still allowed: the video can be
+        # added and the user can rename it (or add text) later.
+    if not text and source_type != "youtube":
         raise HTTPException(status_code=422, detail="Lesson text is empty")
-    if cyrillic_ratio(text) < 0.35:
+    if text and cyrillic_ratio(text) < 0.35:
         raise HTTPException(status_code=422, detail="This does not look like Russian text")
 
-    title = (body.title or "").strip() or ("YouTube lesson" if source_type == "youtube" else text[:48] + ("…" if len(text) > 48 else ""))
+    title = (body.title or "").strip()
+    if not title:
+        if source_type == "youtube":
+            title = transcripts.video_title(video) or (f"YouTube {video}" if video else "YouTube lesson")
+        else:
+            title = text[:48] + ("…" if len(text) > 48 else "")
     cues_json = json.dumps(cues, ensure_ascii=False) if cues else None
     lesson = store.lesson_create(title, text, source_type, video, body.audio_url, cues_json)
     if body.folder_id:
@@ -1093,7 +1092,9 @@ def youtube(url: str):
     found = transcripts.video_id(url)
     if not found:
         raise HTTPException(status_code=400, detail="Not a YouTube URL")
-    return transcripts.fetch(found)
+    result = transcripts.fetch(found)
+    result["title"] = transcripts.video_title(found)
+    return result
 
 
 @app.get("/api/export/anki")
