@@ -141,11 +141,11 @@ export default function Library({ onOpenLesson, notify }) {
       if (manualText.trim()) {
         body.text = manualText.trim()
         body.cues = []
-      } else if (preview && !preview.cues?.length) {
-        notify('Paste the transcript text for this video', 'error')
-        return
       } else if (preview?.cues?.length) {
         body.cues = preview.cues
+      } else {
+        notify('Fetch the transcript or paste the text for this video', 'error')
+        return
       }
     } else {
       if (text.trim().length < 20) {
@@ -356,7 +356,7 @@ export default function Library({ onOpenLesson, notify }) {
               ) : null}
             </label>
 
-            {preview && !preview.cues?.length ? (
+            {!preview?.cues?.length ? (
               <details className="field" open>
                 <summary>Paste the transcript text</summary>
                 <textarea

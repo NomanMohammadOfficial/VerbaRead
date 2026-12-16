@@ -260,9 +260,11 @@ def create_lesson(body: LessonIn):
         video = transcripts.video_id(body.youtube_url or "") or transcripts.video_id(text)
         if not video:
             raise HTTPException(status_code=400, detail="Could not find a YouTube video id in that URL")
+        transcript_hint = None
         if not cues:
             fetched = transcripts.fetch(video)
             cues = fetched.get("cues") or []
+            transcript_hint = fetched.get("error")
             if not text and cues:
                 text = " ".join(cue["text"] for cue in cues)
         if cues and not text:
@@ -270,7 +272,8 @@ def create_lesson(body: LessonIn):
         if not text:
             raise HTTPException(
                 status_code=422,
-                detail="No transcript found for this video. Paste the Russian transcript text instead.",
+                detail=transcript_hint
+                or "No transcript found for this video. Paste the Russian transcript text instead.",
             )
     if not text:
         raise HTTPException(status_code=422, detail="Lesson text is empty")
